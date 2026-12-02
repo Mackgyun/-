@@ -69,6 +69,10 @@ class Fake:
         rows = self.data.get(name, [])
         if request.url.host == "open.assembly.go.kr":
             return httpx.Response(200, json={name: [{"head": [{"list_total_count": len(rows)}]}, {"row": rows}]})
+        if name in ("getApiPblancLgsltList", "policyNewsList2"):  # XML 로만 주는 API
+            tag = "item" if name == "getApiPblancLgsltList" else "NewsItem"
+            body = "".join(f"<{tag}>" + "".join(f"<{k}><![CDATA[{v}]]></{k}>" for k, v in r.items()) + f"</{tag}>" for r in rows)
+            return httpx.Response(200, text=f"<response><resultCode>0</resultCode><items>{body}</items></response>")
         q = request.url.params
         n, page = int(q.get("numOfRows", 100)), int(q.get("pageNo", 1))
         chunk = rows[(page - 1) * n: page * n]
@@ -182,3 +186,78 @@ def test_old_items_seen_later_stay_quiet(env):
     assert new == []
     row = db.one("SELECT * FROM disclosures WHERE rcept_no='mfds:trial:t-late'")
     assert row["alerted_at"] == "bootstrap" and row["first_seen_at"].startswith(dash(late))
+
+
+def test_permit_reads_this_year_only_and_heavy_feeds_wait(env):
+    col, db, fake = env
+    y = now().strftime("%Y")
+    fake.data["getDrugPrdtPrmsnInq08"] = [
+        {"ITEM_SEQ": f"{y}00001", "ITEM_NAME": "새약정", "ENTP_NAME": "작은제약 ", "ITEM_PERMIT_DATE": WEEK,
+         "PERMIT_KIND_CODE": "허가", "INDUTY": "의약품", "SPCLTY_PBLC": "전문의약품"},
+        {"ITEM_SEQ": f"{y}00002", "ITEM_NAME": "세포치료제", "ENTP_NAME": "바이오사", "ITEM_PERMIT_DATE": WEEK,
+         "PERMIT_KIND_CODE": "허가", "INDUTY": "첨단바이오의약품", "SPCLTY_PBLC": "전문의약품"},
+        {"ITEM_SEQ": f"{y}00003", "ITEM_NAME": "탈지면", "ENTP_NAME": "위생사", "ITEM_PERMIT_DATE": WEEK,
+         "PERMIT_KIND_CODE": "신고", "INDUTY": "의약품", "SPCLTY_PBLC": "일반의약품"},
+        {"ITEM_SEQ": "198902026", "ITEM_NAME": "옛약", "ENTP_NAME": "옛회사", "ITEM_PERMIT_DATE": WEEK},  # 번호에 연도가 '포함'만 된 것
+    ]
+    asyncio.run(col.poll())
+    got = {r["report_nm"]: r["level"] for r in db.query("SELECT * FROM disclosures WHERE keyword='의약품 허가'")}
+    assert got == {"[품목허가] 새약정 (전문의약품)": "yellow", "[품목허가] 세포치료제 (전문의약품)": "red",
+                   "[품목신고] 탈지면 (일반의약품)": "gray"}
+    # 허가(60분)·의료기기 임상(180분)은 바로 다음 수집에서는 건너뛴다
+    fake.data["getDrugPrdtPrmsnInq08"].append(
+        {"ITEM_SEQ": f"{y}00009", "ITEM_NAME": "다음약", "ENTP_NAME": "다른제약", "ITEM_PERMIT_DATE": TODAY, "PERMIT_KIND_CODE": "허가"})
+    _, status = asyncio.run(col.poll())
+    assert "mfds:permit" not in status and "mfds:devtrial" not in status and "mfds:recall" in status
+    db.set("gov_last:mfds:permit", (now() - timedelta(hours=2)).isoformat(timespec="seconds"))
+    new, _ = asyncio.run(col.poll())
+    assert [r["report_nm"] for r in new] == ["[품목허가] 다음약 (-)"]
+
+
+def test_government_feeds_and_device_permits(env):
+    col, db, fake = env
+    md = f"{WEEK[4:6]}/{WEEK[6:]}/{WEEK[:4]}"
+    fake.data["getApiPblancLgsltList"] = [
+        {"cntntSeqNo": "n1", "cntntSj": "보건복지부공고제2026-1호(의료법 시행령 일부개정령안 입법예고)", "hopePblictDt": dash(WEEK).replace("-", "."),
+         "basisLawNm": "행정절차법 제41조", "pdfFilePath": "/ezpdf/x.jsp?id=1"},
+        {"cntntSeqNo": "n2", "cntntSj": "국토교통부공고제2026-9호(공항시설법 시행령 입법예고)", "hopePblictDt": dash(WEEK).replace("-", ".")}]
+    fake.data["policyNewsList2"] = [
+        {"NewsItemId": "p1", "Title": "희귀질환 77개 신규 지정", "MinisterCode": "질병관리청", "ApproveDate": f"{md} 10:00:00",
+         "SubTitle1": "국가관리대상<br>확대", "OriginalUrl": "https://www.korea.kr/news/1"},
+        {"NewsItemId": "p2", "Title": "담합 제재 강화", "MinisterCode": "공정거래위원회", "ApproveDate": f"{md} 10:00:00"}]
+    fake.data["getMdlpPrdlstPrmisnList05"] = [
+        {"ENTRPS": "루닛", "PRDUCT": "영상 판독 소프트웨어", "PRDUCT_PRMISN_NO": "제허 26-1 호", "PRMISN_DT": WEEK},
+        {"ENTRPS": "작은회사", "PRDUCT": "부목", "PRDUCT_PRMISN_NO": "제신 26-9 호", "PRMISN_DT": WEEK}]
+    asyncio.run(col.poll())
+    r = {x["report_nm"]: x for x in db.query("SELECT * FROM disclosures WHERE source IN ('gov','mfds')")}
+    notice = r["[입법예고] 의료법 시행령 일부개정령안 입법예고"]
+    assert notice["source"] == "gov" and notice["corp_name"] == "보건복지부" and notice["link"] == "https://gwanbo.go.kr/ezpdf/x.jsp?id=1"
+    assert not any("공항시설법" in k for k in r)  # 보건의료 아닌 공고는 거름
+    news = r["[정책뉴스] 희귀질환 77개 신규 지정"]
+    assert news["corp_name"] == "질병관리청" and news["rcept_dt"] == WEEK and "확대" in news["rm"]
+    assert not any("담합" in k for k in r)
+    assert r["[의료기기 허가] 영상 판독 소프트웨어"]["level"] == "red"  # 감시 기업 루닛
+    assert r["[의료기기 신고] 부목"]["level"] == "gray"
+
+
+def test_lookup_errors_hide_api_key():
+    from newsbot.govdata import redact_keys
+    from newsbot.govtools import GovLookup
+
+    msg = redact_keys("HTTPStatusError('504 for url https://apis.data.go.kr/x?serviceKey=SECRET123&n=1')", "SECRET123")
+    assert "SECRET123" not in msg and "serviceKey=<KEY>" in msg
+
+    async def boom(c):
+        raise RuntimeError("실패 serviceKey=SECRET123")
+
+    out = asyncio.run(GovLookup("SECRET123")._with(boom))
+    assert "SECRET123" not in out["error"]
+
+
+def test_answer_numbers_are_checked_against_tool_results():
+    from newsbot.qa import unverified_numbers
+
+    trace = [{"tool": "drug_price", "output": '{"max_price_krw": 2100556, "since": "20260101", "total_amount_krw": 26713612191}'}]
+    assert unverified_numbers("상한금액 2,100,556원, 2026년 1월 1일부터, 사용금액 26,713,612,191원", trace) == []
+    assert unverified_numbers("상한금액 2,105,556원", trace) == ["2,105,556"]
+    assert unverified_numbers("1월 61건, 합계 352건", trace) == []  # 작은 숫자는 대조하지 않음

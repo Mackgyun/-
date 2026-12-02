@@ -274,14 +274,15 @@ def build_mcp(settings: Settings, db: Database, rules, dart_getter: Callable[[],
         result = await asyncio.to_thread(tools[name].func, {k: v for k, v in args.items() if v is not None})
         return json.dumps(result, ensure_ascii=False, default=str)
 
-    @mcp.tool(annotations=ro, description="수집된 DART·알리오 공시를 기업명·제목 키워드로 찾는다. "
+    @mcp.tool(annotations=ro, description="수집된 DART·알리오 공시와 식약처(회수·허가·임상)·국회(법안·본회의·토론회)·"
+              "정부(입법예고·정책뉴스) 소식을 기업명·제목 키워드로 찾는다. "
               "결과의 id 로 get_disclosure 를 부르면 원문을 볼 수 있다. level: red=중요, yellow=일반, gray=기록.")
     async def search_disclosures(
         ctx: Context,
         query: Annotated[str, Field(description="기업명이나 제목 키워드, 띄어쓰기로 여러 개 (비우면 전체)")] = "",
         days: Annotated[int, Field(description="최근 며칠 (1~365)")] = 7,
         level: Literal["red", "yellow", "gray"] | None = None,
-        source: Literal["dart", "alio"] | None = None,
+        source: Literal["dart", "alio", "mfds", "assembly", "gov"] | None = None,
     ) -> str:
         return await call(ctx, "search_disclosures", {"query": query, "days": days, "level": level, "source": source})
 
@@ -320,6 +321,58 @@ def build_mcp(settings: Settings, db: Database, rules, dart_getter: Callable[[],
         mine_only: bool = False,
     ) -> str:
         return await call(ctx, "search_newsroom_articles", {"query": query, "mine_only": mine_only})
+
+    # --- 공공데이터포털 조회 (서버에 DATA_GO_KR_API_KEY 가 있을 때) -----------------------
+    if settings.data_go_kr_api_key:
+        Str = Annotated[str, Field(description="검색어")]
+
+        @mcp.tool(annotations=ro, description="심평원 약가: 제품명으로 보험 상한금액, 급여 여부, 업체, 성분코드를 찾는다.")
+        async def drug_price(ctx: Context, name: Annotated[str, Field(description="제품명 일부 (예: 키트루다)")]) -> str:
+            return await call(ctx, "drug_price", {"name": name})
+
+        @mcp.tool(annotations=ro, description="심평원 의약품 사용량: 성분의 한 달 사용금액·사용량과 상병별 상위 10개 (자료는 약 1년 늦다).")
+        async def drug_usage(ctx: Context, name: Annotated[str, Field(description="제품명이나 성분코드(9자리)")],
+                             year_month: Annotated[str, Field(description="YYYYMM (비우면 가장 최근)")] = "") -> str:
+            return await call(ctx, "drug_usage", {"name": name, "year_month": year_month})
+
+        @mcp.tool(annotations=ro, description="식약처 의약품 특허(만료일)와 재심사(끝나야 복제약 허가 가능)를 제품명으로 찾는다.")
+        async def drug_patent_reexam(ctx: Context, name: Annotated[str, Field(description="제품명 일부")]) -> str:
+            return await call(ctx, "drug_patent_reexam", {"name": name})
+
+        @mcp.tool(annotations=ro, description="희귀·필수의약품센터 긴급도입 의약품(보험 등재·미등재·마약류)을 약 이름으로 찾는다.")
+        async def emergency_import_drugs(ctx: Context, name: Annotated[str, Field(description="약 이름 일부 (비우면 전체)")] = "") -> str:
+            return await call(ctx, "emergency_import_drugs", {"name": name})
+
+        @mcp.tool(annotations=ro, description="식약처 의약품 임상시험 계획 상세(대상 질환, 단계, 국내/다국가, 원개발사).")
+        async def clinical_trial_detail(ctx: Context, query: Annotated[str, Field(description="임상 제품 코드명, 원개발사 또는 성분명")]) -> str:
+            return await call(ctx, "clinical_trial_detail", {"query": query})
+
+        @mcp.tool(annotations=ro, description="식약처 의료기기 품목허가(등급, 허가번호, 사용목적, 제조원)를 제품명·업체명으로 찾는다.")
+        async def medical_device_info(ctx: Context, product: Annotated[str, Field(description="제품명 일부")] = "",
+                                      company: Annotated[str, Field(description="업체명 일부")] = "") -> str:
+            return await call(ctx, "medical_device_info", {"product": product, "company": company})
+
+        @mcp.tool(annotations=ro, description="식약처 의료기기 임상시험계획 승인 내역을 제품명으로 찾는다.")
+        async def medical_device_trial(ctx: Context, product: Annotated[str, Field(description="제품명 일부")]) -> str:
+            return await call(ctx, "medical_device_trial", {"product": product})
+
+        @mcp.tool(annotations=ro, description="질병관리청 전수신고 감염병 발생 건수(연·월·주별).")
+        async def infectious_disease_stats(ctx: Context, disease: Annotated[str, Field(description="감염병 이름 (예: 백일해)")],
+                                           year_from: int | None = None, year_to: int | None = None,
+                                           period: Literal["year", "month", "week"] = "month") -> str:
+            return await call(ctx, "infectious_disease_stats", {"disease": disease, "year_from": year_from,
+                                                                "year_to": year_to, "period": period})
+
+        @mcp.tool(annotations=ro, description="응급실 실시간 가용 병상과 진료 제한 메시지(의료진 부족 등)를 지역별로 가져온다.")
+        async def emergency_room_status(ctx: Context, sido: Annotated[str, Field(description="시도 (예: 서울특별시)")],
+                                        sigungu: Annotated[str, Field(description="시군구 (비우면 시도 전체)")] = "") -> str:
+            return await call(ctx, "emergency_room_status", {"sido": sido, "sigungu": sigungu})
+
+        @mcp.tool(annotations=ro, description="심평원 병원 기본정보(종별, 의사 수)와 병원평가 등급을 병원 이름으로 찾는다.")
+        async def hospital_evaluation(ctx: Context, name: Annotated[str, Field(description="병원 이름 일부")]) -> str:
+            return await call(ctx, "hospital_evaluation", {"name": name})
+
+        del Str
 
     @mcp.tool(annotations=ro, description="오늘 상황 요약: 최근 24시간 중요·일반 공시 목록, 가장 최근 정기 브리핑, 수집 상태.")
     async def today_overview(ctx: Context) -> str:

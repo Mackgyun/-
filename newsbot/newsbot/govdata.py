@@ -15,6 +15,7 @@ import hashlib
 import logging
 import math
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -27,6 +28,8 @@ from .rules import GRAY, RED, YELLOW, Rules
 log = logging.getLogger(__name__)
 
 DG_BASE = "https://apis.data.go.kr/1471000"
+DG_ROOT = "https://apis.data.go.kr"
+_ORG_PATH = re.compile(r"^[A-Z]?\d{6,7}/")  # '1741000/...', 'B551182/...' 처럼 기관 코드로 시작하면 그대로
 NA_BASE = "https://open.assembly.go.kr/portal/openapi"
 NEDRUG_ITEM = "https://nedrug.mfds.go.kr/pbp/CCBBB01/getItemDetail?itemSeq={}"
 NEDRUG_HOME = "https://nedrug.mfds.go.kr/index"
@@ -68,16 +71,48 @@ def _h(*parts: Any) -> str:
     return hashlib.sha1("|".join(str(p) for p in parts).encode()).hexdigest()[:12]
 
 
+def _check(r: httpx.Response) -> None:
+    """HTTP 오류를 주소 없이 올린다 (주소에 인증키가 들어 있어 로그·AI 답변에 새지 않게)."""
+    if r.status_code >= 400:
+        raise RuntimeError(f"{r.url.host} HTTP {r.status_code}")
+
+
+def redact_keys(text: str, *keys: str) -> str:
+    for k in keys:
+        if k:
+            text = text.replace(k, "<KEY>")
+    return re.sub(r"(serviceKey|ServiceKey|KEY)=[^&\s'\"]+", r"\1=<KEY>", text)
+
+
 class GovClient:
     def __init__(self, dg_key: str, na_key: str, http: httpx.AsyncClient | None = None, delay: float = 0.3):
         self.dg_key, self.na_key = dg_key, na_key
         self.http = http or httpx.AsyncClient(timeout=30, headers={"User-Agent": "chungnyun-newsbot"})
         self.delay = delay
 
+    @staticmethod
+    def _url(path: str) -> str:
+        return f"{DG_ROOT}/{path}" if _ORG_PATH.match(path) else f"{DG_BASE}/{path}"
+
+    async def data_go_xml(self, path: str, **params) -> ET.Element:
+        """JSON을 주지 않는 API(관보, 정책브리핑, 응급의료)용."""
+        r = await self.http.get(self._url(path), params={"serviceKey": self.dg_key, **params})
+        _check(r)
+        await asyncio.sleep(self.delay)
+        try:
+            root = ET.fromstring(r.content)
+        except ET.ParseError:
+            raise RuntimeError(f"공공데이터포털 응답 오류: {_clip(r.text, 160)}") from None
+        code = (root.findtext(".//resultCode") or "").strip()
+        if code not in ("", "0", "00"):
+            raise RuntimeError(f"공공데이터포털 {code}: {root.findtext('.//resultMsg')}")
+        return root
+
     async def data_go(self, path: str, page: int = 1, rows: int = 100, **params) -> tuple[int, list[dict]]:
-        r = await self.http.get(f"{DG_BASE}/{path}", params={"serviceKey": self.dg_key, "type": "json",
-                                                             "numOfRows": rows, "pageNo": page, **params})
-        r.raise_for_status()
+        params.setdefault("type", "json")  # type=None 으로 넘기면 빼고 보낸다 (심평원·질병청은 다른 이름을 쓴다)
+        q = {"serviceKey": self.dg_key, "numOfRows": rows, "pageNo": page, **params}
+        r = await self.http.get(self._url(path), params={k: v for k, v in q.items() if v is not None})
+        _check(r)
         await asyncio.sleep(self.delay)
         try:
             d = r.json()
@@ -105,10 +140,17 @@ class GovClient:
             out += (await self.data_go(path, p, rows, **params))[1]
         return out
 
+    async def data_go_all(self, path: str, rows: int = 100, max_pages: int = 60, **params) -> list[dict]:
+        """정렬 순서가 없는 API를 처음부터 끝까지 읽는다 (건수가 적은 API, 또는 필터로 좁힌 경우)."""
+        total, out = await self.data_go(path, 1, rows, **params)
+        for p in range(2, min(max_pages, math.ceil(total / rows)) + 1):
+            out += (await self.data_go(path, p, rows, **params))[1]
+        return out
+
     async def assembly(self, code: str, page: int = 1, size: int = 100, **params) -> list[dict]:
         r = await self.http.get(f"{NA_BASE}/{code}", params={"KEY": self.na_key, "Type": "json",
                                                              "pIndex": page, "pSize": size, **params})
-        r.raise_for_status()
+        _check(r)
         await asyncio.sleep(self.delay)
         d = r.json()
         v = d.get(code)
@@ -128,6 +170,7 @@ class Feed:
     fetch: Callable[[GovClient], Any]
     convert: Callable[[dict, Rules], dict | None]
     needs: str = "dg"      # dg | na
+    every_min: int = 0     # 0 = 매 수집마다. 무거운(전체를 읽는) 피드는 이 간격으로만 돈다
 
 
 def _row(feed: str, ref: str, corp: str, title: str, date: str, level: str, rm: str, link: str,
@@ -237,6 +280,119 @@ def _device_recall_row(v: dict, rules: Rules) -> dict | None:
                 NEDRUG_HOME, watched, firm.get("BRNO") or "")
 
 
+async def _permit(c: GovClient):
+    """품목허가: 날짜 조건이 없어, 품목일련번호(앞 4자리가 연도)에 올해(1월이면 작년도)를 넣어 올해 것만 읽는다."""
+    years = [now().strftime("%Y")] + ([str(now().year - 1)] if now().month == 1 else [])
+    out: list[dict] = []
+    for y in years:  # 이 조건은 '포함' 검색이라 결과에서 앞자리가 연도인 것만 남긴다
+        out += [r for r in await c.data_go_all("DrugPrdtPrmsnInfoService08/getDrugPrdtPrmsnInq08", prdlst_Stdr_code=y)
+                if str(r.get("ITEM_SEQ") or "").startswith(y)]
+    return out
+
+
+def _permit_row(v: dict, rules: Rules) -> dict | None:
+    corp, seq = (v.get("ENTP_NAME") or "").strip(), v.get("ITEM_SEQ") or ""
+    watched = rules.is_watched(company_key(corp))
+    kind, induty = v.get("PERMIT_KIND_CODE") or "", v.get("INDUTY") or ""
+    # 감시 기업·첨단바이오는 중요, 신고(허가보다 간단한 절차) 품목은 기록
+    level = RED if watched or "첨단바이오" in induty else (GRAY if kind == "신고" else YELLOW)
+    return _row("mfds:permit", seq, corp, f"[품목{kind or '허가'}] {v.get('ITEM_NAME') or ''} ({v.get('SPCLTY_PBLC') or '-'})",
+                _ymd(v.get("ITEM_PERMIT_DATE")), level,
+                f"성분: {_clip(v.get('ITEM_INGR_NAME'), 200) or '-'} · 분류: {v.get('PRDUCT_TYPE') or '-'} · 업종: {induty or '-'}",
+                NEDRUG_ITEM.format(seq) if seq else NEDRUG_HOME, watched, v.get("BIZRNO") or "")
+
+
+async def _device_trial(c: GovClient):
+    return await c.data_go_all("MdeqClncTestPlanAprvAplyListService/getMdeqClncTestPlanAprvAplyListInq")
+
+
+def _device_trial_row(v: dict, rules: Rules) -> dict | None:
+    if (v.get("DEL_YN") or "N") == "Y" or (v.get("INFO_RLS_YN") or "Y") == "N":
+        return None
+    corp = v.get("APLY_BSSH_NM") or v.get("MNFT_IPRT_BSSH_NM") or ""
+    watched = rules.is_watched(company_key(corp))
+    kind = " ".join(x for x in (v.get("CLINIC_EXAM_CODE_NAME"), v.get("CLINIC_EXAM_DETAIL_CODE_NAME")) if x)
+    return _row("mfds:devtrial", v.get("CLST_PLAN_APRV_NO") or _h(corp, v.get("PRDT_NM")), corp,
+                f"[의료기기 임상 승인] {v.get('PRDT_NM') or ''}", _ymd(v.get("APPROVAL_DATE")), RED if watched else YELLOW,
+                f"분류번호 {v.get('MDEQ_CLSF_NO') or '-'}{' · ' + kind if kind else ''} · 제조·수입 {v.get('MNFT_IPRT_BSSH_NM') or '-'}",
+                NEDRUG_HOME, watched, v.get("BRNO") or "")
+
+
+async def _rare(c: GovClient):
+    return await c.data_go_latest("RareMdcinInfoService03/getRareMdcinList03", 100, 1)
+
+
+def _rare_row(v: dict, rules: Rules) -> dict | None:
+    corp = v.get("APPLY_NAME") or v.get("MANUF_NAME") or ""
+    watched = rules.is_watched(company_key(corp))
+    name = v.get("GOODS_NAME") or v.get("PRODT_NAME") or ""
+    return _row("mfds:rare", v.get("RARITY_DRUG_APPOINT_NO") or _h(name), corp or "-", f"[희귀의약품 지정] {name}",
+                _ymd(v.get("APPOINT_DATE")), RED if watched else YELLOW,
+                f"대상 질환: {_clip(v.get('TARGET_DISEASE'), 400) or '-'}\n제조원: {v.get('MANUF_NAME') or '-'}"
+                f"{' · 지정 취소 ' + str(v.get('APPOINT_CANCEL_DATE')) if v.get('APPOINT_CANCEL_DATE') else ''}",
+                NEDRUG_HOME, watched)
+
+
+async def _device_permit(c: GovClient):
+    out: list[dict] = []
+    for d in range(3):  # 허가일자 조건으로 최근 3일 (하루 수십 건)
+        day = (now() - timedelta(days=d)).strftime("%Y%m%d")
+        out += (await c.data_go("MdlpPrdlstPrmisnInfoService06/getMdlpPrdlstPrmisnList05", 1, 100, prmisnDt=day))[1]
+    return out
+
+
+def _device_permit_row(v: dict, rules: Rules) -> dict | None:
+    corp, no = v.get("ENTRPS") or "", v.get("PRDUCT_PRMISN_NO") or ""
+    if v.get("RTRCN_DSCTN_DIVS_CD"):  # 취하·취소된 것
+        return None
+    watched = rules.is_watched(company_key(corp))
+    kind = "허가" if "허" in no else "인증" if "인" in no else "신고" if "신" in no else "허가"
+    maker = v.get("MANUF_NM") or v.get("MNFT_CLNT_NM")
+    return _row("mfds:devpermit", no or _h(corp, v.get("PRDUCT")), corp, f"[의료기기 {kind}] {v.get('PRDUCT') or ''}",
+                _ymd(v.get("PRMISN_DT")), RED if watched else (YELLOW if kind == "허가" else GRAY),
+                f"번호 {no or '-'}{' · 제조원 ' + maker if maker else ''}", NEDRUG_HOME, watched)
+
+
+HEALTH_AGENCIES = ("보건복지부", "식품의약품안전처", "질병관리청")
+HEALTH_LAWS = ("의료법", "약사법", "건강보험", "의료기기", "감염병", "응급의료", "공공보건", "보건의료", "정신건강", "마약류",
+               "첨단재생", "희귀질환", "암관리", "혈액관리", "장기등", "생명윤리", "간호법", "의료급여", "국민건강증진")
+
+
+async def _notice(c: GovClient):
+    root = await c.data_go_xml("1741000/ApiPblancLgsltService/getApiPblancLgsltList", pageNo=1, pageSize=100,
+                               reqFrom=(now() - timedelta(days=14)).strftime("%Y%m%d"), reqTo=now().strftime("%Y%m%d"))
+    rows = [{ch.tag: (ch.text or "").strip() for ch in it} for it in root.iter("item")]
+    return [r for r in rows if r.get("cntntSj", "").startswith(HEALTH_AGENCIES)
+            or any(w in r.get("cntntSj", "") for w in HEALTH_LAWS)]
+
+
+def _notice_row(v: dict, rules: Rules) -> dict | None:
+    title = v.get("cntntSj") or ""
+    agency = re.match(r"^(.+?)(공고|고시|훈령|예규)", title)
+    inner = re.search(r"\((.+)\)\s*$", title)
+    path = v.get("pdfFilePath") or ""
+    return _row("gov:notice", v.get("cntntSeqNo") or _h(title), agency.group(1) if agency else "관보",
+                f"[입법예고] {inner.group(1) if inner else title}", _ymd(v.get("hopePblictDt")), YELLOW,
+                f"{title}\n근거: {v.get('basisLawNm') or '-'}"
+                f"{chr(10) + _clip(v.get('rvsnRsnMainCn'), 600) if v.get('rvsnRsnMainCn') else ''}",
+                f"https://gwanbo.go.kr{path}" if path.startswith("/") else "https://gwanbo.go.kr", False)
+
+
+async def _policy_news(c: GovClient):
+    root = await c.data_go_xml("1371000/policyNewsService2/policyNewsList2",
+                               startDate=(now() - timedelta(days=2)).strftime("%Y%m%d"), endDate=now().strftime("%Y%m%d"))
+    rows = [{ch.tag: "".join(ch.itertext()).strip() for ch in it} for it in root.iter("NewsItem")]
+    return [r for r in rows if r.get("MinisterCode") in HEALTH_AGENCIES]
+
+
+def _policy_news_row(v: dict, rules: Rules) -> dict | None:
+    d = re.match(r"(\d{2})/(\d{2})/(\d{4})", v.get("ApproveDate") or "")
+    sub = re.sub(r"<[^>]+>", " ", v.get("SubTitle1") or "")
+    return _row("gov:news", v.get("NewsItemId") or _h(v.get("Title")), v.get("MinisterCode") or "정부",
+                f"[정책뉴스] {v.get('Title') or ''}", f"{d.group(3)}{d.group(1)}{d.group(2)}" if d else "", YELLOW,
+                _clip(sub, 600), v.get("OriginalUrl") or "https://www.korea.kr", False)
+
+
 # --- 국회 -----------------------------------------------------------------------------------
 COMMITTEE = "보건복지위원회"
 
@@ -295,6 +451,12 @@ FEEDS: list[Feed] = [
     Feed("mfds:shortage", "mfds", "공급중단 보고", _shortage, _shortage_row),
     Feed("mfds:trial", "mfds", "임상시험 승인", _trial, _trial_row),
     Feed("mfds:devrecall", "mfds", "의료기기 회수", _device_recall, _device_recall_row),
+    Feed("mfds:permit", "mfds", "의약품 허가", _permit, _permit_row, every_min=60),
+    Feed("mfds:devtrial", "mfds", "의료기기 임상 승인", _device_trial, _device_trial_row, every_min=180),
+    Feed("mfds:rare", "mfds", "희귀의약품 지정", _rare, _rare_row, every_min=360),
+    Feed("mfds:devpermit", "mfds", "의료기기 허가", _device_permit, _device_permit_row, every_min=60),
+    Feed("gov:notice", "gov", "입법예고", _notice, _notice_row, every_min=60),
+    Feed("gov:news", "gov", "정책뉴스", _policy_news, _policy_news_row, every_min=20),
     Feed("assembly:bill", "assembly", "법안 발의", _bills, _bill_row, "na"),
     Feed("assembly:plenary", "assembly", "본회의 처리", _plenary, _plenary_row, "na"),
     Feed("assembly:seminar", "assembly", "토론회", _seminars, _seminar_row, "na"),
@@ -316,14 +478,20 @@ class GovCollector:
         new_rows: list[dict] = []
         status: dict[str, str] = {}
         for feed in self.enabled_feeds():
+            last_key = f"gov_last:{feed.key}"
+            last = self.db.get(last_key)
+            if feed.every_min and last and now() - datetime.fromisoformat(last) < timedelta(minutes=feed.every_min - 1):
+                continue
             try:
                 raw = await feed.fetch(self.client)
                 rows, added = self._ingest(feed, raw)
                 new_rows += rows
                 status[feed.key] = f"정상 · {added}건 추가"
+                self.db.set(last_key, now_iso())
             except Exception as e:  # noqa: BLE001 - 한 피드가 실패해도 나머지는 돈다
-                status[feed.key] = f"오류: {_clip(repr(e), 180)}"
-                self.db.log("error", f"gov {feed.key}: {e!r}"[:400])
+                msg = redact_keys(repr(e), self.client.dg_key, self.client.na_key)
+                status[feed.key] = f"오류: {_clip(msg, 180)}"
+                self.db.log("error", f"gov {feed.key}: {msg}"[:400])
                 log.warning("gov feed %s failed: %r", feed.key, e)
         return new_rows, status
 
@@ -358,7 +526,7 @@ class GovCollector:
             if quiet and not event and date < today:
                 # 처음 들여온 과거 항목은 그날 수집된 것처럼 둔다 ('미확인' 3일 창에 몰리지 않게)
                 seen_at = f"{date[:4]}-{date[4:6]}-{date[6:8]}T09:00:00+09:00"
-            row = {**r, "rcept_no": key, "stock_code": None, "flr_nm": "식약처" if feed.source == "mfds" else "국회",
+            row = {**r, "rcept_no": key, "stock_code": None, "flr_nm": {"mfds": "식약처", "assembly": "국회"}.get(feed.source, "정부"),
                    "keyword": feed.label, "is_correction": 0, "first_seen_at": seen_at, "source": feed.source,
                    "alerted_at": "bootstrap" if quiet else None}
             if event:

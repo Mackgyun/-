@@ -196,12 +196,15 @@ async def gov_loop(settings: Settings, db: Database, alerter: Alerter, collector
     """식약처·국회 수집 (GOV_POLL_MINUTES 마다)."""
     while True:
         try:
-            new, status = await collector.poll()
+            new, ran = await collector.poll()
+            # 이번에 건너뛴(주기가 긴) 피드는 지난 상태를 그대로 둔다
+            status = {**json.loads(db.get("gov_feeds", "{}") or "{}"), **ran}
+            status = {k: v for k, v in status.items() if k in {f.key for f in collector.enabled_feeds()}}
             bad = [k for k, v in status.items() if v.startswith("오류")]
             db.set("gov_status", "정상" if not bad else f"일부 오류: {', '.join(bad)}")
             db.set("gov_feeds", json.dumps(status, ensure_ascii=False))
             db.set("gov_last_poll_at", now_iso())
-            db.log("gov", f"new={len(new)} " + " ".join(f"{k}={v}" for k, v in status.items())[:400])
+            db.log("gov", f"new={len(new)} " + " ".join(f"{k}={v}" for k, v in ran.items())[:400])
         except Exception as e:  # noqa: BLE001
             db.set("gov_status", f"오류: {str(e)[:200]}")
             db.log("error", f"gov: {e!r}")
@@ -433,7 +436,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
     FEED_SELECT = """SELECT d.*, c.user_id AS claimed_by, u.display_name AS claimed_name, c.written_url, c.written_at
                      FROM disclosures d LEFT JOIN claims c ON c.rcept_no=d.rcept_no
                      LEFT JOIN users u ON u.id=c.user_id"""
-    SPLITS = ("inbox", "red", "beat", "alio", "mfds", "assembly", "unclaimed", "mine", "all")
+    SPLITS = ("inbox", "red", "beat", "alio", "mfds", "assembly", "gov", "unclaimed", "mine", "all")
 
     def _like(text: str) -> str:
         return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -463,7 +466,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
         if split == "beat":
             cond, params = _beat_sql(user_id)
             return ["d.level!='gray'", "t.done_at IS NULL", cond], params
-        if split in ("alio", "mfds", "assembly"):
+        if split in ("alio", "mfds", "assembly", "gov"):
             return ["d.source=?", "d.level!='gray'"], [split]
         if split == "unclaimed":
             return ["d.level='red'", "d.is_correction=0", "c.user_id IS NULL", "d.first_seen_at >= ?"], [recent]
@@ -490,7 +493,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
             params.append(level)
         elif not include_gray and split not in ("all", "mine"):
             where.append("d.level!='gray'")
-        if source in ("dart", "alio", "mfds", "assembly"):
+        if source in ("dart", "alio", "mfds", "assembly", "gov"):
             where.append("d.source=?")
             params.append(source)
         if q:
@@ -638,7 +641,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
                 elif d.get("source") == "alio" and d.get("link") and "disclosureNo=" in d["link"]:
                     html = await alio_client.report_html(d["link"].split("disclosureNo=")[1])
                     doc = "\n".join(" | ".join(r) for t in parse_tables(html) for r in t)[:15000]
-                elif d.get("source") in ("mfds", "assembly"):
+                elif d.get("source") in ("mfds", "assembly", "gov"):
                     doc = f"출처: {d.get('flr_nm')} · {d.get('keyword')}\n{d.get('rm') or ''}\n원문 주소: {d.get('link') or ''}"
             except Exception as e:  # noqa: BLE001
                 db.log("error", f"draft source {ref}: {e!r}")

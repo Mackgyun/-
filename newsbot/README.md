@@ -9,7 +9,9 @@ DART 공시와 알리오(공공기관·국립대병원) 공시를 24시간 모�
 | DART 공시 | 5분마다 최근 300건 재확인 + 매시간 이틀치 대조(공개 지연·순서 뒤섞임 대응). 감시 기업 목록 + 보건의료 업종코드로 선별, 중요·일반·기록 3단계, 정정공시 표시 | DART 키 |
 | 알리오 | 국립대병원·공공 의료기관 25곳의 수시공시(임원, 이사회, 감사, 징계, 경영평가) 감시, 결산(손익계산서) 전년 대비 표 | 없음 (`config/alio.toml`) |
 | 알림 | PC는 Windows 알림(오른쪽 아래), 휴대폰은 홈 화면 앱 푸시. 중요 공시만, 정정은 제외. 처음엔 '기록만' 모드 | HTTPS 또는 localhost |
-| 식약처·국회 | 30분마다 수집해 '식약처'·'국회' 탭과 알림에 넣음. 식약처: 의약품 회수, 안전성서한, 행정처분, 공급중단 보고, 임상시험 승인, 의료기기 회수. 국회: 보건복지위 법안 발의, 본회의 처리(가결은 중요), 보건의료 토론회 일정. 강제 회수·안전성서한·감시 기업 항목은 중요(마스크 회수·생동시험·화장품 처분은 낮춤) | `DATA_GO_KR_API_KEY`(API별 활용신청), `ASSEMBLY_API_KEY` |
+| 식약처·국회 | 10분마다 수집해(허가 1시간, 의료기기 임상 3시간) '식약처'·'국회' 탭과 알림에 넣음. 식약처: 의약품 회수, 안전성서한, 행정처분, 공급중단 보고, 임상시험 승인, 품목허가, 의료기기 회수·임상 승인. 국회: 보건복지위 법안 발의, 본회의 처리(가결은 중요), 보건의료 토론회 일정. 강제 회수·안전성서한·감시 기업 항목은 중요(마스크 회수·생동시험·화장품 처분은 낮춤) | `DATA_GO_KR_API_KEY`(API별 활용신청), `ASSEMBLY_API_KEY` |
+| 정부 소식 | 관보 입법예고(복지부·식약처·질병청, 보건의료 법령)와 정책브리핑 정책뉴스를 '정부' 탭에. 식약처 탭에는 희귀의약품 지정·의료기기 허가도 | `DATA_GO_KR_API_KEY` |
+| 공공데이터 조회 (AI·MCP) | AI 질문과 커넥터에서 바로 조회: 약가(상한금액), 의약품 사용량(성분·상병별, 약 1년 늦음), 특허·재심사, 긴급도입 의약품, 임상 상세, 의료기기 허가·임상, 감염병 발생 추이, 응급실 실시간 병상·진료 제한, 병원평가. 답변의 큰 숫자는 조회 결과와 대조해 다르면 '확인 필요'를 붙임 | `DATA_GO_KR_API_KEY` |
 | PC 알림 프로그램 | 브라우저 없이 Windows 알림을 받는 트레이 앱(`desktop/`). 부팅 시 자동 실행, 꺼져 있던 동안 놓친 알림은 묶어서 | 사내망이면 HTTP도 가능 |
 | 오늘 요약 | 한 문장 요약과 숫자 한 줄, 하루 4번 정기 브리핑(AI 키가 있으면 AI 요약), 명령 팔레트(Ctrl K) | - |
 | 기업 히스토리 | 회사명으로 찾으면 DART 과거 공시(최대 10년, 이 앱을 켜기 전 것 포함), 이 앱이 모은 공시와 담당·기사화 기록, 청년의사 과거 기사, 최근 3개년 매출·영업이익·순이익을 한 화면에. AI 타임라인 요약, AI 질문에서도 "○○ 최근 3년 행보" 같은 질문에 이 자료를 씀 | DART 키 (없으면 앱이 모은 공시만) |
@@ -101,7 +103,7 @@ DART 인증키도 무료입니다. [OpenDART](https://opendart.fss.or.kr)에서 
 
 - 주소: `PUBLIC_URL/mcp` (설정 화면 '내 AI에 연결'에 표시). **이 PC 밖에서 쓰려면 `PUBLIC_URL`이 https여야 합니다**(위 보안 터널).
 - 로그인: 커넥터를 추가하면 브라우저에 이 앱의 로그인·허용 화면이 뜹니다. 기자 본인 계정으로 로그인하고 '허용'을 누르면 끝입니다(OAuth 2.1, PKCE).
-- 도구(모두 읽기 전용): `today_overview`(오늘 공시·브리핑), `search_disclosures`, `get_disclosure`(DART 원문), `company_history`, `company_financials`, `alio_finance`, `search_newsroom_articles`, `writing_guide`(내 스타일북·작성 규칙·비슷한 내 기사), `check_draft_numbers`(초안 숫자 대조).
+- 도구(모두 읽기 전용): `today_overview`(오늘 공시·브리핑), `search_disclosures`, `get_disclosure`(DART 원문), `company_history`, `company_financials`, `alio_finance`, `search_newsroom_articles`, `writing_guide`(내 스타일북·작성 규칙·비슷한 내 기사), `check_draft_numbers`(초안 숫자 대조). 공공데이터 키가 있으면 `drug_price`, `drug_usage`, `drug_patent_reexam`, `emergency_import_drugs`, `clinical_trial_detail`, `medical_device_info`, `medical_device_trial`, `infectious_disease_stats`, `emergency_room_status`, `hospital_evaluation` 10개가 더 붙습니다.
 - 연결하는 곳:
   - **Claude** (웹·데스크톱): 설정 → 커넥터 → 맞춤 커넥터 추가 → 주소 입력. 팀·기업 요금제는 관리자가 조직에 먼저 추가할 수 있습니다.
   - **ChatGPT**: 설정 → 앱·커넥터 → 고급 설정의 개발자 모드 → 커넥터 만들기 → 주소 입력(요금제에 따라 다름).

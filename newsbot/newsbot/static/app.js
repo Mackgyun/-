@@ -11,9 +11,10 @@ const SPLITS = {
   beat: { title: "내 출입처", empty: ["해당 공시가 없습니다", "출입처 기업과 키워드는 설정에서 지정합니다."], key: "3" },
   unclaimed: { title: "담당 미지정", empty: ["담당 미지정 중요 공시가 없습니다", "최근 3일 기준입니다."], key: "4" },
   alio: { title: "알리오", empty: ["알리오 공시가 없습니다", "공공기관 공시는 6시간마다 수집합니다."], key: "5" },
-  mfds: { title: "식약처", empty: ["식약처 소식이 없습니다", "회수·안전성서한·행정처분·공급중단·임상 승인을 30분마다 수집합니다."], key: "6" },
-  assembly: { title: "국회", empty: ["국회 소식이 없습니다", "보건복지위 법안 발의·본회의 처리·보건의료 토론회를 30분마다 수집합니다."], key: "7" },
-  all: { title: "전체", empty: ["수집된 공시가 없습니다", "DART 인증키를 등록하면 수집을 시작합니다."], key: "8" },
+  mfds: { title: "식약처", empty: ["식약처 소식이 없습니다", "회수·안전성서한·행정처분·공급중단·임상·허가를 10분마다 수집합니다."], key: "6" },
+  assembly: { title: "국회", empty: ["국회 소식이 없습니다", "보건복지위 법안 발의·본회의 처리·보건의료 토론회를 10분마다 수집합니다."], key: "7" },
+  gov: { title: "정부", empty: ["정부 소식이 없습니다", "복지부·식약처·질병청 입법예고와 정책뉴스를 수집합니다."], key: "8" },
+  all: { title: "전체", empty: ["수집된 공시가 없습니다", "DART 인증키를 등록하면 수집을 시작합니다."], key: "9" },
   mine: { title: "내 담당", empty: ["담당 공시가 없습니다", "공시를 선택한 뒤 C 키로 담당을 지정합니다."], key: "" },
 };
 
@@ -23,6 +24,7 @@ const SOURCE = {
   alio: { name: "알리오", origin: "알리오 원문", tag: "알리오" },
   mfds: { name: "식약처", origin: "식약처 원문", tag: "식약처" },
   assembly: { name: "국회", origin: "국회 원문", tag: "국회" },
+  gov: { name: "정부", origin: "원문 (관보·정책브리핑)", tag: "정부" },
 };
 const src = (d) => SOURCE[d.source] || SOURCE.dart;
 const isDart = (d) => !d.source || d.source === "dart";
@@ -358,7 +360,7 @@ async function markDone(it) {
   if (!it || it.done_at) return;
   const idx = state.items.findIndex((x) => x.rcept_no === it.rcept_no);
   $(`.item[data-id="${CSS.escape(it.rcept_no)}"]`)?.classList.add("leaving");
-  const removeFromList = !["all", "mine", "alio", "mfds", "assembly"].includes(state.split);
+  const removeFromList = !["all", "mine", "alio", "mfds", "assembly", "gov"].includes(state.split);
   setTimeout(() => {
     if (removeFromList && idx >= 0) {
       state.items.splice(idx, 1);

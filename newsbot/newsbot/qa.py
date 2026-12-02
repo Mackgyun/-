@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import timedelta
 
 from . import company
@@ -34,9 +35,28 @@ def _like(text: str) -> str:
 
 def _disc_out(r: dict) -> dict:
     url = r.get("link") or VIEW_URL.format(rcept_no=r["rcept_no"])
-    return {"id": r["rcept_no"], "source": "알리오" if r.get("source") == "alio" else "DART",
+    return {"id": r["rcept_no"], "source": {"dart": "DART", "alio": "알리오", "mfds": "식약처", "assembly": "국회", "gov": "정부"}.get(r.get("source") or "dart", "DART"),
             "company": r["corp_name"], "title": r["report_nm"], "date": r["rcept_dt"],
             "level": r["level"], "url": url}
+
+
+_NUM = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d{5,})(?:\.\d+)?(?!,?\d)")
+
+
+def unverified_numbers(answer: str, trace: list[dict]) -> list[str]:
+    """답변의 큰 숫자(천 단위 쉼표가 있거나 5자리 이상) 중 도구 결과에 그대로 없는 것.
+
+    AI가 자료의 숫자를 옮기다 틀리는 경우를 잡는다. 날짜·접수번호처럼 긴 숫자도 자료에 있으면 통과한다.
+    """
+    src = re.sub(r"[,\s]", "", " ".join(str(t.get("output", "")) for t in trace))
+    out = []
+    for n in _NUM.findall(answer):
+        plain = n.replace(",", "")
+        if plain.split(".")[0] in src or plain in src:
+            continue
+        if n not in out:
+            out.append(n)
+    return out
 
 
 def build_tools(settings: Settings, db: Database, user: dict, dart: DartClient | None,
@@ -58,7 +78,7 @@ def build_tools(settings: Settings, db: Database, user: dict, dart: DartClient |
         if a.get("level") in ("red", "yellow", "gray"):
             sql += " AND level=?"
             params.append(a["level"])
-        if a.get("source") in ("dart", "alio"):
+        if a.get("source") in ("dart", "alio", "mfds", "assembly", "gov"):
             sql += " AND source=?"
             params.append(a["source"])
         sql += " ORDER BY first_seen_at DESC LIMIT 30"
@@ -130,11 +150,12 @@ def build_tools(settings: Settings, db: Database, user: dict, dart: DartClient |
 
     S = lambda props, req=(): {"type": "object", "properties": props, "required": list(req)}  # noqa: E731
     tools = [
-        Tool("search_disclosures", "수집된 DART·알리오 공시를 기업명·제목 키워드로 찾는다. 최근 며칠인지 정할 수 있다.",
+        Tool("search_disclosures", "수집된 DART·알리오 공시와 식약처(회수·허가·임상 등)·국회(법안·본회의·토론회)·정부(입법예고·정책뉴스) "
+             "소식을 기업명·제목 키워드로 찾는다. 최근 며칠인지 정할 수 있다.",
              S({"query": {"type": "string", "description": "기업명이나 제목 키워드, 띄어쓰기로 여러 개"},
                 "days": {"type": "integer", "description": "최근 며칠 (기본 7)"},
                 "level": {"type": "string", "enum": ["red", "yellow", "gray"]},
-                "source": {"type": "string", "enum": ["dart", "alio"]}}), search_disclosures),
+                "source": {"type": "string", "enum": ["dart", "alio", "mfds", "assembly", "gov"]}}), search_disclosures),
         Tool("get_disclosure", "공시 하나의 상세와 DART 원문 일부를 가져온다. id는 search_disclosures 결과의 id.",
              S({"id": {"type": "string"}}, ["id"]), get_disclosure),
         Tool("company_financials", "상장사의 사업보고서 주요 계정(매출액, 영업이익, 당기순이익 등)을 DART에서 조회한다.",
@@ -149,6 +170,10 @@ def build_tools(settings: Settings, db: Database, user: dict, dart: DartClient |
         Tool("search_newsroom_articles", "청년의사 과거 기사를 검색한다. mine_only=true면 질문한 기자 본인 기사만.",
              S({"query": {"type": "string"}, "mine_only": {"type": "boolean"}}, ["query"]), search_newsroom_articles),
     ]
+    if settings.data_go_kr_api_key:  # 공공데이터포털 조회 (약가·사용량·특허·감염병·응급실·병원평가 등)
+        from .govtools import lookup_tools
+
+        tools += lookup_tools(settings.data_go_kr_api_key, run)
     if settings.mail_enabled:
         tools.append(Tool("search_my_mail", "질문한 기자 본인의 보도자료 메일을 검색한다 (제목·본문·보낸 사람).",
                           S({"query": {"type": "string"}, "days": {"type": "integer"}}), search_my_mail))
@@ -166,11 +191,15 @@ def ask(settings: Settings, db: Database, llm: LLM, user: dict, question: str, d
     tools = build_tools(settings, db, user, dart, loop, rules)
     system = SYSTEM.format(today=now().strftime("%Y년 %m월 %d일 %H:%M"))
     result = llm.agent(system, history, tools, tier="main", user_id=user["id"], purpose="question")
+    bad = unverified_numbers(result.text, result.trace) if result.trace else []
+    if bad:
+        result.text += ("\n\n확인 필요: 다음 숫자는 조회한 자료에서 그대로 찾지 못했습니다. 원문과 대조하세요. "
+                        + ", ".join(bad[:12]))
     db.execute("INSERT INTO chats(user_id, question, answer, trace_json, model, created_at) VALUES(?,?,?,?,?,?)",
                (user["id"], question, result.text, json.dumps(result.trace, ensure_ascii=False), result.model,
                 now_iso()))
     return {"answer": result.text, "trace": [{"tool": t["tool"], "input": t["input"]} for t in result.trace],
-            "model": result.model}
+            "model": result.model, "unverified_numbers": bad}
 
 
 # --- 정기 브리핑 -------------------------------------------------------------
