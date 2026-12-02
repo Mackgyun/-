@@ -17,6 +17,15 @@ from .db import now
 from .govdata import GovClient, redact_keys
 
 HIRA_RETRY = 2
+USAGE_MAX_PAGES = 10  # 의약품 사용량: 1000행씩 최대 10쪽
+
+
+def _transient(e: Exception) -> bool:
+    """다시 해 볼 만한 오류: 시간 초과·연결 끊김, 심평원 99(DB 연결 부족), HTTP 5xx·429."""
+    if isinstance(e, (httpx.TimeoutException, httpx.TransportError)):
+        return True
+    m = str(e)
+    return " 99:" in m or any(f"HTTP {c}" in m for c in (429, 500, 502, 503, 504))
 
 
 def _first(v: Any) -> list[dict]:
@@ -43,15 +52,19 @@ class GovLookup:
 
     async def _hira(self, c: GovClient, path: str, **params) -> tuple[int, list[dict]]:
         """심평원 API: _type=json, 응답이 response 로 한 번 더 감싸져 있고 가끔 일시 오류(99)가 난다."""
+        # 쪽 번호·건수는 반복 전에 한 번만 꺼낸다 (재시도 때 1쪽·100건으로 돌아가 합계가 겹치거나 빠지지 않게)
+        page, rows = params.pop("pageNo", 1), params.pop("numOfRows", 100)
         last: Exception | None = None
         for i in range(HIRA_RETRY + 1):
             try:
-                total, items = await c.data_go(path, params.pop("pageNo", 1), params.pop("numOfRows", 100),
-                                               type=None, _type="json", **params)
+                total, items = await c.data_go(path, page, rows, type=None, _type="json", **params)
                 return total, [i2.get("item", i2) if set(i2) == {"item"} else i2 for i2 in items]
-            except (RuntimeError, httpx.TimeoutException, httpx.TransportError) as e:  # 99: 심평원 DB 연결 부족, 시간 초과
+            except (RuntimeError, httpx.TimeoutException, httpx.TransportError) as e:
+                if not _transient(e):  # 인증키·파라미터 오류 같은 영구 오류는 바로 올린다
+                    raise
                 last = e
-                await asyncio.sleep(1.5 * (i + 1))
+                if i < HIRA_RETRY:  # 마지막 실패 뒤에는 기다리지 않는다
+                    await asyncio.sleep(1.5 * (i + 1))
         raise RuntimeError(f"심평원 서버가 응답하지 않습니다. 잠시 뒤 다시 시도하세요. ({last})")
 
     # --- 의약품 -------------------------------------------------------------------------------
@@ -79,7 +92,8 @@ class GovLookup:
                                                diagYm=ym, gnlNmCd=code, insupTp=0, cpmdPrscTp="01")
                 if not rows:
                     continue
-                for p in range(2, min(4, -(-total // 1000)) + 1):
+                pages = -(-total // 1000)
+                for p in range(2, min(USAGE_MAX_PAGES, pages) + 1):
                     rows += (await self._hira(c, "B551182/msupUserInfoService1.2/getCmpnSickList1.2", pageNo=p,
                                               numOfRows=1000, diagYm=ym, gnlNmCd=code, insupTp=0, cpmdPrscTp="01"))[1]
                 amt = sum(float(r.get("msupUseAmt") or 0) for r in rows)
@@ -88,10 +102,14 @@ class GovLookup:
                 for r in rows:
                     by_sick[r.get("st3SickSymNm") or "-"] = by_sick.get(r.get("st3SickSymNm") or "-", 0) + float(r.get("msupUseAmt") or 0)
                 top = sorted(by_sick.items(), key=lambda kv: -kv[1])[:10]
+                partial = len(rows) < total
                 return {"source": "심평원 의약품사용정보(성분별·상병별, 조제 기준)", "ingredient": rows[0].get("gnlNmCdNm"),
-                        "ingredient_code": code, "year_month": ym, "total_amount_krw": round(amt),
+                        "ingredient_code": code, "year_month": ym,
+                        "rows_read": len(rows), "rows_total": total, "complete": not partial,
+                        ("partial_amount_krw" if partial else "total_amount_krw"): round(amt),
                         "total_quantity": round(qty), "top_diseases": [{"disease": k, "amount_krw": round(v)} for k, v in top],
-                        "note": "건강보험·의료급여 합계. 심평원 공개 자료는 약 1년 늦게 올라옵니다."}
+                        "note": ("일부 행만 읽은 합계입니다. 전체 합계로 쓰지 마세요. " if partial else "")
+                                + "건강보험·의료급여 합계. 심평원 공개 자료는 약 1년 늦게 올라옵니다."}
             return {"error": f"성분코드 {code}의 사용량 자료를 찾지 못했습니다 (조회한 달: {', '.join(months[:3])} 등)."}
         return await self._with(go)
 
@@ -169,7 +187,7 @@ class GovLookup:
             y1 = year_from or y2
             ptype = {"year": 1, "month": 2, "week": 3}.get(period, 2)
             rows: list[dict] = []
-            page = 1
+            page, total = 1, 0
             while page <= 30:
                 total, items = await c.data_go("1790387/EIDAPIService01/PeriodBasic01", page, 1000, type=None, resType=2,
                                                searchPeriodType=ptype, searchStartYear=y1, searchEndYear=y2)
@@ -180,7 +198,9 @@ class GovLookup:
             key = disease.replace(" ", "")
             hit = [r for r in rows if key in (r.get("icdNm") or "").replace(" ", "")]
             names = sorted({r.get("icdNm") for r in hit})
-            return {"source": "질병관리청 전수신고 감염병 발생현황", "matched": names[:10],
+            complete = len(rows) >= total and len(hit) <= 200
+            return {"source": "질병관리청 전수신고 감염병 발생현황", "matched": names[:10], "complete": complete,
+                    "note": None if complete else "자료가 많아 일부만 보여 줍니다. 기간을 좁혀 다시 조회하세요.",
                     "rows": [{"period": r.get("period"), "disease": r.get("icdNm"), "group": r.get("icdGroupNm"),
                               "cases": r.get("resultVal")} for r in hit][:200],
                     "hint": None if hit else "감염병 이름이 맞는지 확인하세요 (예: 백일해, 홍역, 결핵, 엠폭스)."}
@@ -190,15 +210,18 @@ class GovLookup:
         """응급실 실시간 가용 병상과 진료 제한 메시지."""
         async def go(c):
             beds = await c.data_go_xml("B552657/ErmctInfoInqireService/getEmrrmRltmUsefulSckbdInfoInqire",
-                                       STAGE1=sido, STAGE2=sigungu, pageNo=1, numOfRows=50)
+                                       STAGE1=sido, STAGE2=sigungu, pageNo=1, numOfRows=500)
             msgs = await c.data_go_xml("B552657/ErmctInfoInqireService/getEmrrmSrsillDissMsgInqire",
-                                       Q0=sido, Q1=sigungu, pageNo=1, numOfRows=100)
+                                       Q0=sido, Q1=sigungu, pageNo=1, numOfRows=500)
             hospitals = [{"name": it.findtext("dutyName"), "er_beds_available": it.findtext("hvec"),
                           "updated": it.findtext("hvidate"), "phone": it.findtext("dutyTel3")} for it in beds.iter("item")]
             notes = [{"hospital": it.findtext("dutyName"), "message": it.findtext("symBlkMsg"),
                       "type": it.findtext("symBlkMsgTyp"), "until": it.findtext("symBlkEndDtm")} for it in msgs.iter("item")]
+            total = int(beds.findtext(".//totalCount") or 0)
+            complete = total <= len(hospitals) and len(notes) <= 60
             return {"source": "국립중앙의료원 응급의료기관 정보(실시간)", "region": f"{sido} {sigungu}".strip(),
-                    "hospitals": hospitals, "restriction_messages": notes[:60]}
+                    "hospitals": hospitals, "restriction_messages": notes[:60], "complete": complete,
+                    "note": None if complete else "일부 병원·메시지만 보여 줍니다. 시군구를 지정해 다시 조회하세요."}
         return await self._with(go)
 
     async def hospital_eval(self, name: str) -> dict:

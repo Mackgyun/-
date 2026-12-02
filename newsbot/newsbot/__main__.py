@@ -66,8 +66,8 @@ def main(argv: list[str] | None = None) -> int:
         if not pw:
             return 1
         db.execute("UPDATE users SET pw_hash=? WHERE id=?", (auth.hash_password(pw), user["id"]))
-        db.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
-        print("비밀번호를 바꿨습니다. 기존 로그인은 모두 끊겼습니다.")
+        auth.revoke_all(db, user["id"])
+        print("비밀번호를 바꿨습니다. 웹·PC 알림 프로그램·AI 커넥터 연결이 모두 끊겼습니다.")
         return 0
 
     if args.cmd == "backup":
@@ -116,7 +116,9 @@ def main(argv: list[str] | None = None) -> int:
 
     app = create_app(settings, db)
     print(f"청년의사 브리핑: {settings.public_url}  (알림 모드: {settings.alert_mode})")
-    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info", log_config=None)
+    # 같은 PC의 프록시(Caddy 등)가 붙인 X-Forwarded-For 만 믿는다. 밖에서 온 요청이 넣은 헤더는 무시된다
+    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info", log_config=None,
+                proxy_headers=True, forwarded_allow_ips="127.0.0.1,::1")
     return 0
 
 

@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable
+from urllib.parse import quote, quote_plus
 
 import httpx
 
@@ -78,10 +79,13 @@ def _check(r: httpx.Response) -> None:
 
 
 def redact_keys(text: str, *keys: str) -> str:
+    """인증키를 가린다. 키 그대로, URL 인코딩된 모양(+ → %2B 등), 주소의 serviceKey=·KEY= 값까지."""
+    text = str(text)
     for k in keys:
         if k:
-            text = text.replace(k, "<KEY>")
-    return re.sub(r"(serviceKey|ServiceKey|KEY)=[^&\s'\"]+", r"\1=<KEY>", text)
+            for form in {k, quote(k, safe=""), quote_plus(k, safe="")}:
+                text = re.sub(re.escape(form), "<KEY>", text, flags=re.I)
+    return re.sub(r"(servicekey|key|crtfc_key)=[^&\s'\"]+", r"\1=<KEY>", text, flags=re.I)
 
 
 class GovClient:
@@ -89,6 +93,14 @@ class GovClient:
         self.dg_key, self.na_key = dg_key, na_key
         self.http = http or httpx.AsyncClient(timeout=30, headers={"User-Agent": "chungnyun-newsbot"})
         self.delay = delay
+        self.notes: list[str] = []          # 이번 수집에서 일부만 읽은 경우 (피드 상태에 표시)
+        self.since: datetime | None = None  # 이 피드가 마지막으로 성공한 때 (멈췄던 기간을 다시 훑는 데 씀)
+
+    def days_back(self, default: int, cap: int = 14) -> int:
+        """기본 조회 일수. 서버가 오래 멈췄다 켜지면 마지막 성공일부터 다시 훑는다 (최대 cap 일)."""
+        if not self.since:
+            return default
+        return max(default, min(cap, (now() - self.since).days + 2))
 
     @staticmethod
     def _url(path: str) -> str:
@@ -103,6 +115,11 @@ class GovClient:
             root = ET.fromstring(r.content)
         except ET.ParseError:
             raise RuntimeError(f"공공데이터포털 응답 오류: {_clip(r.text, 160)}") from None
+        # 게이트웨이 오류(키 미등록·호출 한도 초과 등)는 HTTP 200 + OpenAPI_ServiceResponse 로 온다
+        gw = (root.findtext(".//returnReasonCode") or "").strip()
+        if root.tag == "OpenAPI_ServiceResponse" or gw:
+            msg = root.findtext(".//returnAuthMsg") or root.findtext(".//errMsg") or "게이트웨이 오류"
+            raise RuntimeError(f"공공데이터포털 {gw or 'ERR'}: {msg}")
         code = (root.findtext(".//resultCode") or "").strip()
         if code not in ("", "0", "00"):
             raise RuntimeError(f"공공데이터포털 {code}: {root.findtext('.//resultMsg')}")
@@ -145,6 +162,8 @@ class GovClient:
         total, out = await self.data_go(path, 1, rows, **params)
         for p in range(2, min(max_pages, math.ceil(total / rows)) + 1):
             out += (await self.data_go(path, p, rows, **params))[1]
+        if total > rows * max_pages:
+            self.notes.append(f"{len(out):,}/{total:,}건만 읽음")
         return out
 
     async def assembly(self, code: str, page: int = 1, size: int = 100, **params) -> list[dict]:
@@ -335,9 +354,9 @@ def _rare_row(v: dict, rules: Rules) -> dict | None:
 
 async def _device_permit(c: GovClient):
     out: list[dict] = []
-    for d in range(3):  # 허가일자 조건으로 최근 3일 (하루 수십 건)
+    for d in range(c.days_back(3)):  # 허가일자 조건으로 최근 3일 (하루 수십 건). 멈췄던 기간이 있으면 그만큼 더
         day = (now() - timedelta(days=d)).strftime("%Y%m%d")
-        out += (await c.data_go("MdlpPrdlstPrmisnInfoService06/getMdlpPrdlstPrmisnList05", 1, 100, prmisnDt=day))[1]
+        out += await c.data_go_all("MdlpPrdlstPrmisnInfoService06/getMdlpPrdlstPrmisnList05", 100, 10, prmisnDt=day)
     return out
 
 
@@ -359,9 +378,17 @@ HEALTH_LAWS = ("의료법", "약사법", "건강보험", "의료기기", "감염
 
 
 async def _notice(c: GovClient):
-    root = await c.data_go_xml("1741000/ApiPblancLgsltService/getApiPblancLgsltList", pageNo=1, pageSize=100,
-                               reqFrom=(now() - timedelta(days=14)).strftime("%Y%m%d"), reqTo=now().strftime("%Y%m%d"))
-    rows = [{ch.tag: (ch.text or "").strip() for ch in it} for it in root.iter("item")]
+    q = {"reqFrom": (now() - timedelta(days=c.days_back(14, 30))).strftime("%Y%m%d"), "reqTo": now().strftime("%Y%m%d")}
+    rows: list[dict] = []
+    for page in range(1, 11):  # 100건씩, 전체 건수만큼 (최대 10쪽)
+        root = await c.data_go_xml("1741000/ApiPblancLgsltService/getApiPblancLgsltList", pageNo=page, pageSize=100, **q)
+        got = [{ch.tag: (ch.text or "").strip() for ch in it} for it in root.iter("item")]
+        rows += got
+        total = int(root.findtext(".//totalCount") or 0)
+        if len(got) < 100 or (total and len(rows) >= total):
+            break
+    else:
+        c.notes.append(f"관보 {len(rows):,}건까지만 읽음")
     return [r for r in rows if r.get("cntntSj", "").startswith(HEALTH_AGENCIES)
             or any(w in r.get("cntntSj", "") for w in HEALTH_LAWS)]
 
@@ -380,16 +407,20 @@ def _notice_row(v: dict, rules: Rules) -> dict | None:
 
 async def _policy_news(c: GovClient):
     root = await c.data_go_xml("1371000/policyNewsService2/policyNewsList2",
-                               startDate=(now() - timedelta(days=2)).strftime("%Y%m%d"), endDate=now().strftime("%Y%m%d"))
+                               startDate=(now() - timedelta(days=c.days_back(2, 3))).strftime("%Y%m%d"),
+                               endDate=now().strftime("%Y%m%d"))
     rows = [{ch.tag: "".join(ch.itertext()).strip() for ch in it} for it in root.iter("NewsItem")]
     return [r for r in rows if r.get("MinisterCode") in HEALTH_AGENCIES]
 
 
 def _policy_news_row(v: dict, rules: Rules) -> dict | None:
     d = re.match(r"(\d{2})/(\d{2})/(\d{4})", v.get("ApproveDate") or "")
+    date = f"{d.group(3)}{d.group(1)}{d.group(2)}" if d else _ymd(v.get("ApproveDate"))
+    if not date:  # 날짜를 못 읽은 기사를 오늘 소식으로 넣지 않는다
+        raise ValueError(f"정책뉴스 날짜 형식: {v.get('ApproveDate')!r}")
     sub = re.sub(r"<[^>]+>", " ", v.get("SubTitle1") or "")
     return _row("gov:news", v.get("NewsItemId") or _h(v.get("Title")), v.get("MinisterCode") or "정부",
-                f"[정책뉴스] {v.get('Title') or ''}", f"{d.group(3)}{d.group(1)}{d.group(2)}" if d else "", YELLOW,
+                f"[정책뉴스] {v.get('Title') or ''}", date, YELLOW,
                 _clip(sub, 600), v.get("OriginalUrl") or "https://www.korea.kr", False)
 
 
@@ -478,21 +509,35 @@ class GovCollector:
         new_rows: list[dict] = []
         status: dict[str, str] = {}
         for feed in self.enabled_feeds():
-            last_key = f"gov_last:{feed.key}"
-            last = self.db.get(last_key)
-            if feed.every_min and last and now() - datetime.fromisoformat(last) < timedelta(minutes=feed.every_min - 1):
-                continue
+            last_key, fail_key = f"gov_last:{feed.key}", f"gov_fail:{feed.key}"
+            last, failed_at = self.db.get(last_key), self.db.get(fail_key)
+            if feed.every_min:
+                if last and now() - datetime.fromisoformat(last) < timedelta(minutes=feed.every_min - 1):
+                    continue
+                # 무거운 피드가 방금 실패했으면 매 수집마다 다시 두드리지 않고 30분 쉰다
+                if failed_at and now() - datetime.fromisoformat(failed_at) < timedelta(minutes=min(feed.every_min, 30) - 1):
+                    continue
+            self.client.notes = []
+            self.client.since = datetime.fromisoformat(last) if last else None
             try:
                 raw = await feed.fetch(self.client)
-                rows, added = self._ingest(feed, raw)
+                rows, added, bad = self._ingest(feed, raw)
                 new_rows += rows
-                status[feed.key] = f"정상 · {added}건 추가"
-                self.db.set(last_key, now_iso())
+                head = "일부만 수집" if self.client.notes else "정상"
+                extra = "".join(f" · {n}" for n in self.client.notes) + (f" · 형식 오류 {bad}건" if bad else "")
+                status[feed.key] = f"{head} · {added}건 추가{extra}"
+                if raw and bad == len(raw):  # 받은 것을 하나도 못 읽었으면 정상이 아니다
+                    status[feed.key] = f"오류: 받은 {bad}건을 모두 읽지 못함 (형식 변경?)"
+                    self.db.set(fail_key, now_iso())
+                else:
+                    self.db.set(last_key, now_iso())
+                    self.db.set(fail_key, "")
             except Exception as e:  # noqa: BLE001 - 한 피드가 실패해도 나머지는 돈다
                 msg = redact_keys(repr(e), self.client.dg_key, self.client.na_key)
                 status[feed.key] = f"오류: {_clip(msg, 180)}"
+                self.db.set(fail_key, now_iso())
                 self.db.log("error", f"gov {feed.key}: {msg}"[:400])
-                log.warning("gov feed %s failed: %r", feed.key, e)
+                log.warning("gov feed %s failed: %s", feed.key, msg)
         return new_rows, status
 
     def _ingest(self, feed: Feed, raw: list[dict]) -> tuple[list[dict], int]:
@@ -505,11 +550,12 @@ class GovCollector:
         watch_from = (datetime.strptime(boot_day, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
         boot_cut = (now() - timedelta(days=BOOTSTRAP_DAYS)).strftime("%Y%m%d")
         keep_cut = (now() - timedelta(days=KEEP_DAYS)).strftime("%Y%m%d")
-        alerts, added = [], 0
+        alerts, added, bad = [], 0, 0
         for v in raw:
             try:
                 r = feed.convert(v, self.rules)
             except Exception as e:  # noqa: BLE001 - 형식이 다른 한 건 때문에 피드 전체가 멈추지 않게
+                bad += 1
                 self.db.log("error", f"gov {feed.key} convert: {e!r}"[:300])
                 continue
             if not r:
@@ -541,4 +587,4 @@ class GovCollector:
                 alerts.append(row)
         if first:
             self.db.set(boot_key, today)
-        return alerts, added
+        return alerts, added, bad

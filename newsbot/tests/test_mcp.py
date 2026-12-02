@@ -228,3 +228,16 @@ def test_mcp_disabled(tmp_path: Path):
     with TestClient(create_app(settings, Database(settings.db_path), start_poller=False)) as client:
         assert client.post("/mcp", json={}).status_code in (404, 405)
         assert client.get("/.well-known/oauth-authorization-server").status_code == 404
+
+
+def test_admin_deactivate_and_password_reset_cut_connector(env):
+    """계정을 끄거나 비밀번호를 다시 정하면 AI 커넥터 토큰도 끊긴다. 다시 켜도 예전 토큰은 되살아나지 않는다."""
+    client, db, uid = env
+    tok, client_id, _, _ = connect(client)
+    assert init(client, tok["access_token"]).status_code == 200
+    auth.revoke_all(db, uid)  # reset-password 와 관리자 비활성화가 부르는 함수
+    assert init(client, tok["access_token"]).status_code == 401
+    r = client.post("/token", data={"grant_type": "refresh_token", "refresh_token": tok["refresh_token"],
+                                    "client_id": client_id})
+    assert r.status_code == 400
+    assert not db.one("SELECT 1 FROM oauth_tokens WHERE user_id=?", (uid,))

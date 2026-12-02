@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 import re
 from datetime import timedelta
@@ -16,7 +17,7 @@ from .articles import search_articles
 from .config import Settings
 from .dart import VIEW_URL, DartClient
 from .db import Database, now, now_iso
-from .llm import LLM, Tool
+from .llm import LLM, TRACE_KEEP, Tool
 
 SYSTEM = """당신은 한국 의료전문지 '청년의사' 기자를 돕는 취재 보조원입니다. 오늘은 {today}입니다.
 - 반드시 도구로 찾은 자료만 근거로 답합니다. 찾지 못하면 "수집된 자료에서 확인되지 않았습니다"라고 말합니다.
@@ -40,22 +41,43 @@ def _disc_out(r: dict) -> dict:
             "level": r["level"], "url": url}
 
 
-_NUM = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d{5,})(?:\.\d+)?(?!,?\d)")
+TOOL_TIMEOUT = 200  # 초. 심평원 재시도(60초×3 + 대기)보다 길게
+_RUN = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_GROUPED = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?")
+CHECK_MARK = "\n\n확인 필요: "
 
 
-def unverified_numbers(answer: str, trace: list[dict]) -> list[str]:
-    """답변의 큰 숫자(천 단위 쉼표가 있거나 5자리 이상) 중 도구 결과에 그대로 없는 것.
-
-    AI가 자료의 숫자를 옮기다 틀리는 경우를 잡는다. 날짜·접수번호처럼 긴 숫자도 자료에 있으면 통과한다.
-    """
-    src = re.sub(r"[,\s]", "", " ".join(str(t.get("output", "")) for t in trace))
+def _numbers(text: str) -> list[tuple[str, str]]:
+    """글에서 숫자를 (원래 모양, 비교용 모양)으로 뽑는다.
+    '1,234,567' 은 하나의 수, '2100556,2105556' 처럼 쉼표 규칙에 맞지 않으면 쉼표마다 나눈다.
+    비교용 모양은 쉼표를 빼고 소수점 아래 끝의 0을 지운다 (12345.0 → 12345, 1.50 → 1.5)."""
     out = []
-    for n in _NUM.findall(answer):
-        plain = n.replace(",", "")
-        if plain.split(".")[0] in src or plain in src:
+    for m in _RUN.finditer(text or ""):
+        tok = m.group().rstrip(",")
+        parts = [tok] if _GROUPED.fullmatch(tok) else [p for p in tok.split(",") if p]
+        for p in parts:
+            plain = p.replace(",", "")
+            if "." in plain:
+                plain = plain.rstrip("0").rstrip(".")
+            out.append((p, plain))
+    return out
+
+
+def unverified_numbers(answer: str, trace: list[dict], question: str = "") -> list[str]:
+    """답변의 큰 숫자(천 단위 쉼표가 있거나 정수부 5자리 이상) 중 도구 결과·질문에 똑같은 수가 없는 것.
+
+    숫자 하나하나를 통째로 비교한다 (부분 문자열 비교는 2,671,361,219 처럼 자릿수가 틀린 수를 놓친다).
+    작은 숫자·비율·'267억' 같은 한글 단위 표기는 검사하지 않는다.
+    """
+    src = {plain for t in trace for _, plain in _numbers(str(t.get("output", "")))}
+    src |= {plain for _, plain in _numbers(question)}
+    out = []
+    for shown, plain in _numbers(answer):
+        if "," not in shown and len(plain.split(".")[0]) < 5:
             continue
-        if n not in out:
-            out.append(n)
+        if plain in src or shown in out:
+            continue
+        out.append(shown)
     return out
 
 
@@ -64,7 +86,12 @@ def build_tools(settings: Settings, db: Database, user: dict, dart: DartClient |
     def run(coro):
         if loop is None:
             return asyncio.run(coro)
-        return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=120)
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return fut.result(timeout=TOOL_TIMEOUT)
+        except concurrent.futures.TimeoutError:
+            fut.cancel()  # 뒤에서 계속 돌지 않게
+            raise RuntimeError(f"자료 조회가 {TOOL_TIMEOUT}초 안에 끝나지 않았습니다. 잠시 뒤 다시 시도하세요.") from None
 
     def search_disclosures(a: dict):
         days = max(1, min(int(a.get("days", 7) or 7), 365))
@@ -89,11 +116,14 @@ def build_tools(settings: Settings, db: Database, user: dict, dart: DartClient |
         if not r:
             return {"error": "없는 공시"}
         out = _disc_out(r)
-        if r.get("source", "dart") == "dart" and dart and settings.dart_api_key:
-            try:
-                out["text"] = run(dart.document_text(r["rcept_no"], limit=8000))
-            except Exception as e:  # noqa: BLE001
-                out["text_error"] = str(e)
+        if (r.get("source") or "dart") == "dart":
+            if dart and settings.dart_api_key:
+                try:
+                    out["text"] = run(dart.document_text(r["rcept_no"], limit=8000))
+                except Exception as e:  # noqa: BLE001
+                    out["text_error"] = str(e)
+        elif r.get("rm"):  # 식약처·국회·정부·알리오: 수집할 때 저장한 내용(회수 사유, 입법예고 사유, 정책뉴스 요약 등)
+            out["text"] = r["rm"]
         return out
 
     def company_financials(a: dict):
@@ -186,17 +216,21 @@ def ask(settings: Settings, db: Database, llm: LLM, user: dict, question: str, d
     recent = db.query("SELECT question, answer FROM chats WHERE user_id=? ORDER BY id DESC LIMIT 3", (user["id"],))
     history: list[dict] = []
     for c in reversed(recent):
-        history += [{"role": "user", "content": c["question"]}, {"role": "assistant", "content": c["answer"][:3000]}]
+        # 지난 답에 붙인 '확인 필요' 경고는 빼고 넘긴다 (경고 속 숫자를 AI가 다시 쓰는 일이 없게)
+        prev = c["answer"].split(CHECK_MARK)[0]
+        history += [{"role": "user", "content": c["question"]}, {"role": "assistant", "content": prev[:3000]}]
     history.append({"role": "user", "content": question})
     tools = build_tools(settings, db, user, dart, loop, rules)
     system = SYSTEM.format(today=now().strftime("%Y년 %m월 %d일 %H:%M"))
     result = llm.agent(system, history, tools, tier="main", user_id=user["id"], purpose="question")
-    bad = unverified_numbers(result.text, result.trace) if result.trace else []
+    # 대조는 AI가 실제로 받은 도구 결과 전체로 한다 (저장할 때만 줄인다)
+    bad = unverified_numbers(result.text, result.trace, question) if result.trace else []
     if bad:
-        result.text += ("\n\n확인 필요: 다음 숫자는 조회한 자료에서 그대로 찾지 못했습니다. 원문과 대조하세요. "
+        result.text += (CHECK_MARK + "다음 숫자는 조회한 자료에서 그대로 찾지 못했습니다. 원문과 대조하세요. "
                         + ", ".join(bad[:12]))
+    stored = [{**t, "output": str(t.get("output", ""))[:TRACE_KEEP]} for t in result.trace]
     db.execute("INSERT INTO chats(user_id, question, answer, trace_json, model, created_at) VALUES(?,?,?,?,?,?)",
-               (user["id"], question, result.text, json.dumps(result.trace, ensure_ascii=False), result.model,
+               (user["id"], question, result.text, json.dumps(stored, ensure_ascii=False), result.model,
                 now_iso()))
     return {"answer": result.text, "trace": [{"tool": t["tool"], "input": t["input"]} for t in result.trace],
             "model": result.model, "unverified_numbers": bad}

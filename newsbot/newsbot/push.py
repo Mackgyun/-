@@ -30,6 +30,9 @@ SUMMARY_OVER = 5  # 한 번에 이보다 많으면 기자별로 묶어 한 통�
 DEVICE_ALERT_DAYS = 7  # PC 프로그램이 꺼져 있던 동안의 알림을 이 기간까지 보관
 
 
+DEVICE_IDLE_DAYS = 60  # 이 기간 동안 한 번도 접속하지 않은 PC 알림 프로그램은 다시 로그인
+
+
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -104,9 +107,15 @@ class Pusher:
     def device_user(self, token: str | None) -> dict | None:
         if not token:
             return None
-        row = self.db.one("""SELECT d.id device_id, d.name, u.id, u.username, u.display_name FROM devices d
+        row = self.db.one("""SELECT d.id device_id, d.name, d.created_at, d.last_seen_at,
+                                    u.id, u.username, u.display_name FROM devices d
                              JOIN users u ON u.id=d.user_id WHERE d.token_hash=? AND u.active=1""", (_hash(token),))
         if row:
+            # 오래 안 쓴 기기는 끊는다 (분실·퇴사 PC). 켜져 있는 PC는 계속 묻기 때문에 영향 없음
+            seen = row.get("last_seen_at") or row.get("created_at") or ""
+            if seen < (now() - timedelta(days=DEVICE_IDLE_DAYS)).isoformat(timespec="seconds"):
+                self.db.execute("DELETE FROM devices WHERE id=?", (row["device_id"],))
+                return None
             self.db.execute("UPDATE devices SET last_seen_at=? WHERE id=?", (now_iso(), row["device_id"]))
         return row
 

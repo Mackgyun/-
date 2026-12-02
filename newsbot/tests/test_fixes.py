@@ -261,26 +261,7 @@ def test_api_input_checks(app_ctx):
     assert client.get("/api/counts").json()["mine"] == len(client.get("/api/feed?split=mine").json()["items"]) == 2
 
 
-# --- B20 터널 뒤 로그인 잠금은 실제 IP 기준 ----------------------------------
-def test_login_lock_uses_forwarded_ip(app_ctx):
-    client, db = app_ctx
-    inner = client.app
-
-    async def from_loopback(scope, receive, send):  # 같은 PC의 터널(cloudflared)을 거쳐 온 요청
-        if scope["type"] == "http":
-            scope = {**scope, "client": ("127.0.0.1", 50000)}
-        await inner(scope, receive, send)
-
-    tunnel = TestClient(from_loopback)
-    for _ in range(5):
-        tunnel.post("/api/login", json={"username": "admin", "password": "wrong-password"},
-                    headers={"CF-Connecting-IP": "203.0.113.9"})
-    bad = tunnel.post("/api/login", json={"username": "admin", "password": "admin-password-1"},
-                      headers={"CF-Connecting-IP": "203.0.113.9"})
-    assert bad.status_code == 429  # 공격한 IP는 잠김
-    ok = tunnel.post("/api/login", json={"username": "admin", "password": "admin-password-1"},
-                     headers={"CF-Connecting-IP": "198.51.100.1"})
-    assert ok.status_code == 200  # 다른 곳의 진짜 사용자는 로그인됨
+# --- B20 로그인 잠금: tests/test_security.py 로 옮김 (위조 가능한 헤더는 더 이상 믿지 않음) ---
 
 
 # --- B10 설정 오류 -----------------------------------------------------------

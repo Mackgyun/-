@@ -14,7 +14,8 @@ from .db import Database, now, now_iso
 
 SESSION_DAYS = 30
 INVITE_DAYS = 7
-MAX_FAILS = 5
+MAX_FAILS = 5            # 같은 아이디·같은 IP
+MAX_ACCOUNT_FAILS = 20   # 같은 아이디, IP 상관없이 (IP를 바꿔 가며 시도하는 경우)
 LOCK_SECONDS = 600
 
 _SCRYPT = {"n": 2**14, "r": 8, "p": 1, "dklen": 32}
@@ -43,30 +44,54 @@ def validate_password(password: str) -> str | None:
     return None
 
 
+def normalize_username(username: str) -> str:
+    return (username or "").strip().lower()
+
+
 class LoginLimiter:
-    """아이디·IP별 연속 실패 5회면 10분 잠금 (메모리 기준)."""
+    """로그인 실패 제한 (메모리 기준).
+
+    아이디·IP별 연속 5회, 아이디 하나에 IP를 바꿔 가며 20회 실패하면 10분 잠근다.
+    아이디는 앞뒤 공백·대소문자를 정리한 뒤 세므로 ' admin' 같은 변형으로 우회할 수 없다.
+    """
+
+    MAX_KEYS = 10000
 
     def __init__(self):
         self._fails: dict[str, tuple[int, float]] = {}
         self._lock = threading.Lock()
 
-    def locked(self, key: str) -> bool:
-        with self._lock:
-            count, since = self._fails.get(key, (0, 0.0))
-            if count >= MAX_FAILS and time.monotonic() - since < LOCK_SECONDS:
-                return True
-            if count >= MAX_FAILS:
-                self._fails.pop(key, None)
-            return False
+    @staticmethod
+    def _keys(username: str, ip: str) -> list[tuple[str, int]]:
+        u = normalize_username(username)[:64]
+        return [(f"{u}|{ip}", MAX_FAILS), (f"acct:{u}", MAX_ACCOUNT_FAILS)]
 
-    def fail(self, key: str) -> None:
-        with self._lock:
-            count, _ = self._fails.get(key, (0, 0.0))
-            self._fails[key] = (count + 1, time.monotonic())
-
-    def reset(self, key: str) -> None:
-        with self._lock:
+    def _locked_key(self, key: str, limit: int) -> bool:
+        count, since = self._fails.get(key, (0, 0.0))
+        if count >= limit and time.monotonic() - since < LOCK_SECONDS:
+            return True
+        if count >= limit:
             self._fails.pop(key, None)
+        return False
+
+    def locked(self, username: str, ip: str) -> bool:
+        with self._lock:
+            return any(self._locked_key(k, n) for k, n in self._keys(username, ip))
+
+    def fail(self, username: str, ip: str) -> None:
+        with self._lock:
+            t = time.monotonic()
+            if len(self._fails) >= self.MAX_KEYS:  # 오래된 기록 정리 (메모리가 끝없이 늘지 않게)
+                for k in [k for k, (_, since) in self._fails.items() if t - since >= LOCK_SECONDS]:
+                    del self._fails[k]
+            for k, _ in self._keys(username, ip):
+                count, _since = self._fails.get(k, (0, 0.0))
+                self._fails[k] = (count + 1, t)
+
+    def reset(self, username: str, ip: str) -> None:
+        """로그인 성공: 이 IP의 연속 실패만 지운다 (아이디 전체 기록은 시간이 지나야 풀린다)."""
+        with self._lock:
+            self._fails.pop(self._keys(username, ip)[0][0], None)
 
 
 def create_user(db: Database, username: str, display_name: str, password: str, role: str = "reporter") -> int:
@@ -78,14 +103,26 @@ def create_user(db: Database, username: str, display_name: str, password: str, r
         return int(cur.lastrowid)
 
 
+_DUMMY_HASH = hash_password("timing-equalizer")  # 없는 아이디 비교용 (한 번만 만든다)
+
+
 def authenticate(db: Database, username: str, password: str) -> dict | None:
-    user = db.one("SELECT * FROM users WHERE username=? AND active=1", (username.strip().lower(),))
+    user = db.one("SELECT * FROM users WHERE username=? AND active=1", (normalize_username(username),))
     if user and verify_password(password, user["pw_hash"]):
         return user
-    # 존재하지 않는 아이디도 같은 시간이 걸리도록 해시 한 번 계산
+    # 존재하지 않는 아이디도 같은 시간이 걸리도록 해시 한 번 계산 (있는 아이디와 똑같이 1회)
     if not user:
-        verify_password(password, hash_password("timing-equalizer"))
+        verify_password(password, _DUMMY_HASH)
     return None
+
+
+def revoke_all(db: Database, user_id: int) -> None:
+    """이 계정의 모든 로그인을 끊는다: 웹 세션, PC 알림 프로그램, AI 커넥터(MCP) 토큰.
+    비밀번호를 바꾸거나 계정을 비활성화할 때 부른다."""
+    with db.tx() as c:
+        c.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        c.execute("DELETE FROM devices WHERE user_id=?", (user_id,))
+        c.execute("DELETE FROM oauth_tokens WHERE user_id=?", (user_id,))
 
 
 def create_session(db: Database, user_id: int) -> str:

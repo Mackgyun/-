@@ -8,6 +8,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -331,8 +332,35 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
     app.state.llm, app.state.alio = llm, alio_collector
     app.state.gov = gov_collector
 
+    cookie = ("__Host-" + COOKIE) if settings.secure_cookies else COOKIE
+    _pub = urlsplit(settings.public_url)
+    public_origin = f"{_pub.scheme}://{_pub.netloc}".lower()
+
+    def _same_origin(request: Request) -> bool:
+        """브라우저가 붙이는 Sec-Fetch-Site·Origin 으로 우리 화면에서 보낸 요청인지 본다.
+        둘 다 없으면(브라우저 밖 도구) 쿠키 정책에 맡긴다."""
+        site = request.headers.get("sec-fetch-site")
+        if site:
+            return site in ("same-origin", "none")
+        origin = (request.headers.get("origin") or "").lower()
+        if not origin:
+            return True
+        if origin == public_origin:
+            return True
+        host = (request.headers.get("host") or "").lower()
+        return bool(host) and urlsplit(origin).netloc == host
+
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
+        # 다른 사이트가 로그인한 기자의 쿠키를 빌려 상태를 바꾸는 요청(CSRF)을 막는다.
+        # sslip.io 같은 공용 주소에서는 남의 하위 주소도 '같은 사이트'라 SameSite=Lax 만으로는 부족하다.
+        # PC 알림 프로그램(/api/device/*)은 쿠키 대신 토큰을 쓰고, /mcp·/token 등은 OAuth 로 보호된다.
+        path = request.url.path
+        if request.method not in ("GET", "HEAD", "OPTIONS") and (
+                (path.startswith("/api/") and not path.startswith("/api/device/")) or path == "/oauth/consent"):
+            if not _same_origin(request):
+                db.log("csrf_block", f"{request.method} {path} origin={request.headers.get('origin', '')[:80]}")
+                return JSONResponse({"detail": "다른 사이트에서 보낸 요청은 받지 않습니다."}, status_code=403)
         resp: Response = await call_next(request)
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "same-origin"
@@ -349,7 +377,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     # --- 인증 -----------------------------------------------------------
     def current_user(request: Request) -> dict:
-        user = auth.session_user(db, request.cookies.get(COOKIE))
+        user = auth.session_user(db, request.cookies.get(cookie))
         if not user:
             raise HTTPException(401, "로그인이 필요합니다.")
         full = db.one("SELECT reporter_id, monthly_limit_krw FROM users WHERE id=?", (user["id"],))
@@ -361,29 +389,25 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
         return user
 
     def _set_cookie(resp: Response, token: str) -> None:
-        resp.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=settings.secure_cookies,
+        resp.set_cookie(cookie, token, httponly=True, samesite="lax", secure=settings.secure_cookies,
                         max_age=auth.SESSION_DAYS * 86400)
 
     def client_ip(request: Request) -> str:
-        """같은 PC의 보안 터널(cloudflared 등)을 거쳐 온 요청은 터널이 붙인 원래 IP를 쓴다."""
-        host = request.client.host if request.client else ""
-        if host in ("127.0.0.1", "::1"):
-            fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for", "").split(",")[0]
-            if fwd.strip():
-                return fwd.strip()[:64]
-        return host
+        """접속 IP. 같은 PC의 프록시(Caddy·cloudflared)가 붙인 X-Forwarded-For 는 uvicorn 이 이미 반영한다
+        (127.0.0.1·::1 에서 온 것만 믿음). 요청자가 마음대로 넣을 수 있는 헤더는 여기서 다시 읽지 않는다."""
+        return request.client.host if request.client else ""
 
     @app.post("/api/login")
     def login(body: LoginIn, request: Request, response: Response):
-        key = f"{body.username.lower()}|{client_ip(request)}"
-        if limiter.locked(key):
+        ip = client_ip(request)
+        if limiter.locked(body.username, ip):
             raise HTTPException(429, "로그인 실패가 많아 10분 동안 잠겼습니다.")
         user = auth.authenticate(db, body.username, body.password)
         if not user:
-            limiter.fail(key)
+            limiter.fail(body.username, ip)
             db.log("login_fail", body.username[:40])
             raise HTTPException(401, "아이디 또는 비밀번호가 맞지 않습니다.")
-        limiter.reset(key)
+        limiter.reset(body.username, ip)
         _set_cookie(response, auth.create_session(db, user["id"]))
         return {"ok": True}
 
@@ -399,10 +423,10 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     @app.post("/api/logout")
     def logout(request: Request, response: Response):
-        token = request.cookies.get(COOKIE)
+        token = request.cookies.get(cookie)
         if token:
             auth.delete_session(db, token)
-        response.delete_cookie(COOKIE)
+        response.delete_cookie(cookie, secure=settings.secure_cookies, samesite="lax")
         return {"ok": True}
 
     @app.get("/api/me")
@@ -868,15 +892,15 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     @app.post("/api/device/login")
     def device_login(body: DeviceLoginIn, request: Request):
-        key = f"{body.username.lower()}|{client_ip(request)}"
-        if limiter.locked(key):
+        ip = client_ip(request)
+        if limiter.locked(body.username, ip):
             raise HTTPException(429, "로그인 실패가 많아 10분 동안 잠겼습니다.")
         user = auth.authenticate(db, body.username, body.password)
         if not user:
-            limiter.fail(key)
+            limiter.fail(body.username, ip)
             db.log("login_fail", f"device:{body.username[:40]}")
             raise HTTPException(401, "아이디 또는 비밀번호가 맞지 않습니다.")
-        limiter.reset(key)
+        limiter.reset(body.username, ip)
         token = pusher.add_device(user["id"], body.name)
         db.log("device", f"login user {user['id']} ({body.name[:40]})")
         return {"token": token, "display_name": user["display_name"], "last_id": pusher.last_alert_id(user["id"]),
@@ -943,8 +967,8 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
         if user_id == user["id"]:
             raise HTTPException(400, "자기 자신은 비활성화할 수 없습니다.")
         db.execute("UPDATE users SET active=? WHERE id=?", (1 if active else 0, user_id))
-        if not active:
-            db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+        if not active:  # 웹·PC 알림 프로그램·AI 커넥터 연결을 모두 끊는다 (다시 켜도 예전 연결은 되살아나지 않음)
+            auth.revoke_all(db, user_id)
         return {"ok": True}
 
     @app.post("/api/admin/users/{user_id}/limit")
@@ -1036,7 +1060,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
         @app.get("/oauth/consent")
         def oauth_consent(request: Request, req: str = ""):
-            user = auth.session_user(db, request.cookies.get(COOKIE))
+            user = auth.session_user(db, request.cookies.get(cookie))
             pending = oauth.pending(req)
             return HTMLResponse(consent_page(pending, user), status_code=200 if pending else 410,
                                 headers={"Cache-Control": "no-store"})
@@ -1050,18 +1074,18 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
                 return HTMLResponse(consent_page(None, None), status_code=410)
             if action == "deny":
                 return RedirectResponse(oauth.deny(req_id), status_code=302)
-            user = auth.session_user(db, request.cookies.get(COOKIE))
+            user = auth.session_user(db, request.cookies.get(cookie))
             if not user:
                 username = str(form.get("username", ""))
-                key = f"{username.lower()}|{client_ip(request)}"
-                if limiter.locked(key):
+                ip = client_ip(request)
+                if limiter.locked(username, ip):
                     return HTMLResponse(consent_page(pending, None, "로그인 실패가 많아 10분 동안 잠겼습니다."), 429)
                 user = auth.authenticate(db, username, str(form.get("password", "")))
                 if not user:
-                    limiter.fail(key)
+                    limiter.fail(username, ip)
                     db.log("login_fail", f"mcp {username[:40]}")
                     return HTMLResponse(consent_page(pending, None, "아이디 또는 비밀번호가 맞지 않습니다."), 401)
-                limiter.reset(key)
+                limiter.reset(username, ip)
             return RedirectResponse(oauth.approve(req_id, user["id"]), status_code=302)
 
         @app.get("/api/mcp")

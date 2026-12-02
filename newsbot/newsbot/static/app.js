@@ -498,7 +498,7 @@ function commands(query) {
     { grp: "작업", label: "이 기기 알림 설정", run: () => enablePush().catch((e) => toast(e.message)) },
     { grp: "보기", label: "테마 전환 (시스템, 라이트, 다크)", run: cycleTheme },
     { grp: "보기", label: "목록 밀도 전환 (기본, 촘촘)", run: () => applyDensity(store.get("nb-density") === "compact" ? "comfy" : "compact") },
-    { grp: "도움말", label: "단축키 J/K 이동, Enter 열기, E 확인, C 담당, O 원문, D 초안, Z 실행 취소, 1~6 목록 전환", run: () => {} },
+    { grp: "도움말", label: "단축키 J/K 이동, Enter 열기, E 확인, C 담당, O 원문, D 초안, Z 실행 취소(5초 안), 1~9 목록 전환, Esc 닫기", run: () => {} },
   ].filter(Boolean);
   const q = query.trim().toLowerCase();
   const hits = q ? list.filter((c) => c.label.toLowerCase().includes(q) || c.grp.includes(q)) : list;
@@ -580,7 +580,10 @@ document.addEventListener("keydown", (e) => {
 
 // ---------- AI 질문 ----------
 const TOOL_NAMES = { search_disclosures: "공시 검색", get_disclosure: "공시 원문", company_financials: "DART 재무",
-  alio_finance: "알리오 결산", search_newsroom_articles: "기사 검색", search_my_mail: "내 메일" };
+  alio_finance: "알리오 결산", company_history: "기업 히스토리", search_newsroom_articles: "기사 검색", search_my_mail: "내 메일",
+  drug_price: "약가", drug_usage: "의약품 사용량", drug_patent_reexam: "특허·재심사", emergency_import_drugs: "긴급도입 의약품",
+  clinical_trial_detail: "임상시험", medical_device_info: "의료기기 허가", medical_device_trial: "의료기기 임상",
+  infectious_disease_stats: "감염병 통계", emergency_room_status: "응급실 현황", hospital_evaluation: "병원평가" };
 
 function linkify(text) {
   const frag = document.createDocumentFragment();

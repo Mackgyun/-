@@ -139,14 +139,14 @@ class ClaudeBackend:
             for b in resp.content:
                 if getattr(b, "type", "") == "tool_use":
                     out = _run_tool(by_name, b.name, b.input)
-                    trace.append({"tool": b.name, "input": b.input, "output": out[:TRACE_KEEP]})
+                    trace.append({"tool": b.name, "input": b.input, "output": out})
                     results.append({"type": "tool_result", "tool_use_id": b.id, "content": out})
             messages.append({"role": "user", "content": results})
         return "답변을 만들지 못했습니다. 기업명이나 기간을 좁혀 다시 질문하세요.", trace, usages
 
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-TRACE_KEEP = 20000  # 도구 결과 보관 길이 (답변 숫자 대조에 쓴다)
+TRACE_KEEP = 20000  # 도구 결과를 DB에 남길 때의 길이 (숫자 대조는 줄이기 전 전체로 한다)
 BUSY_COOLDOWN_SEC = 300
 
 
@@ -219,7 +219,7 @@ class OpenAIBackend:
                 except json.JSONDecodeError:
                     args = {}
                 out = _run_tool(by_name, c.function.name, args)
-                trace.append({"tool": c.function.name, "input": args, "output": out[:TRACE_KEEP]})
+                trace.append({"tool": c.function.name, "input": args, "output": out})
                 messages.append({"role": "tool", "tool_call_id": c.id, "content": out})
         return "답변을 만들지 못했습니다. 기업명이나 기간을 좁혀 다시 질문하세요.", trace, usages
 
