@@ -196,7 +196,7 @@ def test_impossible_date_is_a_format_error_not_today(env):  # noqa: F811
                   "RECALL_COMMAND_DATE": "2026-02-30", "ITEM_SEQ": "9"}})
     _, status = asyncio.run(col.poll())
     assert not db.one("SELECT 1 FROM disclosures WHERE report_nm LIKE '%이상한날%'")
-    assert "형식 오류 1건" in status["mfds:recall"]
+    assert "날짜 없음 1건 건너뜀" in status["mfds:recall"] and status["mfds:recall"].startswith("정상")
 
 
 def test_register_then_revoked_before_auto_login(tmp_path: Path, monkeypatch):
@@ -225,6 +225,24 @@ def test_limiter_never_exceeds_max_keys(monkeypatch):
         with lim.attempt(f"user{i}", f"10.0.0.{i}") as a:
             a.failed()
         assert len(lim._fails) <= 4
+    # 상한에서 기존 계정이 새 IP로 실패해도 넘지 않고, 그 계정 기록은 지워지지 않는다
+    for i in range(5):
+        with lim.attempt("user9", f"10.9.9.{i}") as a:
+            a.failed()
+        assert len(lim._fails) <= 4
+    assert lim._fails["acct:user9"][0] == 6
+
+
+def test_missing_dates_skip_without_blocking_checkpoint(env):  # noqa: F811
+    col, db, fake = env
+    fake.data["getMdcinRtrvlSleStpgelList05"] = [
+        {"item": {"PRDUCT": "자진회수약", "ENTRPS": "회사", "RTRVL_RESN": "-", "ENFRC_YN": "N",
+                  "RECALL_COMMAND_DATE": "", "RTRVL_APRV_DT": "2026-11-28", "ITEM_SEQ": "7"}},
+        {"item": {"PRDUCT": "날짜없음", "ENTRPS": "회사", "RTRVL_RESN": "-", "ENFRC_YN": "N", "ITEM_SEQ": "8"}}]
+    _, status = asyncio.run(col.poll())
+    assert db.one("SELECT rcept_dt FROM disclosures WHERE report_nm LIKE '%자진회수약%'")["rcept_dt"] == "20261128"
+    assert not db.one("SELECT 1 FROM disclosures WHERE report_nm LIKE '%날짜없음%'")
+    assert status["mfds:recall"].startswith("정상") and db.get("gov_last:mfds:recall")
 
 
 def test_notice_full_pages_without_total_is_partial():

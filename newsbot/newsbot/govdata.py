@@ -203,10 +203,24 @@ class Feed:
     every_min: int = 0     # 0 = 매 수집마다. 무거운(전체를 읽는) 피드는 이 간격으로만 돈다
 
 
+class MissingDate(ValueError):
+    """날짜가 없거나 달력에 없는 날짜인 행. 저장하지 않고 건너뛰되, 피드 오류로 세지는 않는다
+    (정상 응답에도 날짜가 빈 행이 있을 수 있어, 오류로 세면 수집 기준점이 영영 멈춘다)."""
+
+
+def _first_date(v: dict, *fields: str) -> str:
+    """앞에서부터 읽을 수 있는 첫 날짜."""
+    for f in fields:
+        d = _ymd(v.get(f))
+        if d:
+            return d
+    return ""
+
+
 def _row(feed: str, ref: str, corp: str, title: str, date: str, level: str, rm: str, link: str,
          watched: bool, corp_code: str = "") -> dict:
-    if not date:  # 날짜가 없거나 달력에 없는 날짜: 오늘 소식으로 넣으면 옛 항목이 새 알림이 된다 → 형식 오류로 센다
-        raise ValueError(f"{feed}: 날짜를 읽지 못함 ({_clip(title, 40)})")
+    if not date:  # 날짜가 없거나 달력에 없는 날짜: 오늘 소식으로 넣으면 옛 항목이 새 알림이 된다 → 건너뛴다
+        raise MissingDate(f"{feed}: 날짜 없음 ({_clip(title, 40)})")
     return {"ref": f"{feed}:{ref}", "corp_code": corp_code or "", "corp_name": _clip(corp, 60) or "-",
             "report_nm": _clip(title, 200), "rcept_dt": date, "level": level,
             "rm": rm.strip()[:2000] or None, "link": link, "watched": int(watched)}
@@ -218,7 +232,9 @@ async def _recall(c: GovClient):
 
 
 def _recall_row(v: dict, rules: Rules) -> dict | None:
-    corp, seq, date = v.get("ENTRPS") or "", v.get("ITEM_SEQ") or "", _ymd(v.get("RECALL_COMMAND_DATE"))
+    corp, seq = v.get("ENTRPS") or "", v.get("ITEM_SEQ") or ""
+    # 자진 회수는 명령일이 비어 있을 수 있어 다른 날짜 필드로 (필드 이름은 API 명세의 날짜 항목들)
+    date = _first_date(v, "RECALL_COMMAND_DATE", *sorted(k for k in v if k.endswith(("_DATE", "_DT")) and k != "RECALL_COMMAND_DATE"))
     forced = (v.get("ENFRC_YN") or "").upper() == "Y"
     watched = rules.is_watched(company_key(corp))
     # 보건용 마스크(의약외품) 성능 부적합 회수는 잦고 기사 가치가 낮아 감시 기업이 아니면 일반으로
@@ -345,7 +361,9 @@ def _device_trial_row(v: dict, rules: Rules) -> dict | None:
     watched = rules.is_watched(company_key(corp))
     kind = " ".join(x for x in (v.get("CLINIC_EXAM_CODE_NAME"), v.get("CLINIC_EXAM_DETAIL_CODE_NAME")) if x)
     return _row("mfds:devtrial", v.get("CLST_PLAN_APRV_NO") or _h(corp, v.get("PRDT_NM")), corp,
-                f"[의료기기 임상 승인] {v.get('PRDT_NM') or ''}", _ymd(v.get("APPROVAL_DATE")), RED if watched else YELLOW,
+                f"[의료기기 임상 승인] {v.get('PRDT_NM') or ''}",
+                _first_date(v, "APPROVAL_DATE", *sorted(k for k in v if k.endswith(("_DATE", "_DT", "_YMD")) and k != "APPROVAL_DATE")),
+                RED if watched else YELLOW,
                 f"분류번호 {v.get('MDEQ_CLSF_NO') or '-'}{' · ' + kind if kind else ''} · 제조·수입 {v.get('MNFT_IPRT_BSSH_NM') or '-'}",
                 NEDRUG_HOME, watched, v.get("BRNO") or "")
 
@@ -541,7 +559,8 @@ class GovCollector:
                 rows, added, bad = self._ingest(feed, raw)
                 new_rows += rows
                 head = "일부만 수집" if (self.client.notes or bad) else "정상"
-                extra = "".join(f" · {n}" for n in self.client.notes) + (f" · 형식 오류 {bad}건" if bad else "")
+                extra = ("".join(f" · {n}" for n in self.client.notes) + (f" · 형식 오류 {bad}건" if bad else "")
+                         + (f" · 날짜 없음 {self.skipped}건 건너뜀" if getattr(self, "skipped", 0) else ""))
                 status[feed.key] = f"{head} · {added}건 추가{extra}"
                 if raw and bad == len(raw):  # 받은 것을 하나도 못 읽었으면 정상이 아니다
                     status[feed.key] = f"오류: 받은 {bad}건을 모두 읽지 못함 (형식 변경?)"
@@ -570,9 +589,13 @@ class GovCollector:
         boot_cut = (now() - timedelta(days=BOOTSTRAP_DAYS)).strftime("%Y%m%d")
         keep_cut = (now() - timedelta(days=KEEP_DAYS)).strftime("%Y%m%d")
         alerts, added, bad = [], 0, 0
+        self.skipped = 0
         for v in raw:
             try:
                 r = feed.convert(v, self.rules)
+            except MissingDate:
+                self.skipped += 1
+                continue
             except Exception as e:  # noqa: BLE001 - 형식이 다른 한 건 때문에 피드 전체가 멈추지 않게
                 bad += 1
                 msg = redact_keys(repr(e), self.client.dg_key, self.client.na_key)

@@ -77,14 +77,18 @@ class LoginLimiter:
             return 0
         return count
 
-    def _prune(self, t: float, room: int) -> None:
-        """새로 넣을 room 개 자리를 남기고 상한을 지킨다."""
+    def _prune(self, t: float, keep: set[str]) -> None:
+        """이번에 쓸 키(keep)는 지우지 않고, 그것들을 넣은 뒤에도 상한을 넘지 않게 자리를 만든다."""
+        room = sum(1 for k in keep if k not in self._fails)
         if len(self._fails) + room <= self.MAX_KEYS:
             return
-        for k in [k for k, (_, since) in self._fails.items() if t - since >= LOCK_SECONDS]:
+        for k in [k for k, (_, since) in self._fails.items() if t - since >= LOCK_SECONDS and k not in keep]:
             del self._fails[k]
-        while self._fails and len(self._fails) + room > self.MAX_KEYS:  # 그래도 많으면 가장 오래된 것부터
-            del self._fails[min(self._fails, key=lambda k: self._fails[k][1])]
+        while len(self._fails) + room > self.MAX_KEYS:  # 그래도 많으면 가장 오래된 것부터 (이번 키 제외)
+            others = [k for k in self._fails if k not in keep]
+            if not others:
+                break
+            del self._fails[min(others, key=lambda k: self._fails[k][1])]
 
     def attempt(self, username: str, ip: str) -> "_Attempt":
         keys = self._keys(username, ip)
@@ -106,7 +110,7 @@ class LoginLimiter:
                 else:
                     self._pending.pop(k, None)
             if failed:
-                self._prune(t, sum(1 for k, _ in keys if k not in self._fails))
+                self._prune(t, {k for k, _ in keys})
                 for k, _ in keys:
                     self._fails[k] = (self._count(k, t) + 1, t)
             else:  # 로그인 성공: 이 IP의 연속 실패만 지운다 (아이디 전체 기록은 시간이 지나야 풀린다)
