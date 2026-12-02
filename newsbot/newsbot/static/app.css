@@ -228,7 +228,11 @@ label.inline { flex-direction: row; align-items: center; gap: var(--s2); font-we
 .item[aria-selected="true"] { background: var(--accent-soft); }
 .item.leaving { opacity: 0; transform: translateX(16px); }
 .item .lv { font-size: .8rem; font-weight: 650; }
-.lv.red { color: var(--red); } .lv.yellow { color: var(--amber); } .lv.gray { color: var(--text-3); }
+.lv.red { color: var(--red); } .lv.yellow { color: var(--text-2); font-weight: 550; } .lv.gray { color: var(--text-3); font-weight: 500; }
+.item.lv-gray .who { font-weight: 550; color: var(--text-2); }
+.item.lv-gray .title { color: var(--text-3); }
+.item.done .who, .item.done .title { color: var(--text-3); font-weight: 500; }
+.item .seen { font-size: .75rem; color: var(--text-3); }
 .item .who { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 14em; }
 .item.unread .who { font-weight: 750; }
 .item .title { color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -256,6 +260,17 @@ label.inline { flex-direction: row; align-items: center; gap: var(--s2); font-we
 .more { align-self: center; }
 .empty { text-align: center; color: var(--text-2); padding: 64px var(--s4); display: flex; flex-direction: column; gap: var(--s2); align-items: center; }
 .empty strong { color: var(--text); font-size: 1.07rem; }
+.empty .next { margin: var(--s2) 0 0; display: flex; gap: var(--s2); align-items: center; font-size: .93rem; }
+.empty .next a { color: var(--accent); text-underline-offset: 3px; }
+.empty .next .sep, .today .older { color: var(--text-3); }
+.today .older { margin: 0; font-size: .875rem; }
+.today .older a { color: var(--accent); text-underline-offset: 3px; }
+/* 한국어 줄바꿈: 어절 중간에서 끊지 않는다 (keep-all 만 쓰면 긴 영문·숫자가 넘치므로 break-word 함께) */
+h1, h2, h3, p, li, .d-title, .story, .empty, .bubble, .banner, td, th, dd {
+  word-break: keep-all; overflow-wrap: break-word;
+}
+h1, h2, h3, .d-title, .empty strong { text-wrap: balance; }
+.bubble { overflow-wrap: anywhere; }  /* 공백 없는 긴 주소가 휴대폰 화면 밖으로 넘치지 않게 (어절은 keep-all 로 지킴) */
 .skeleton { height: var(--row); margin: 2px 0; border-radius: var(--r); background: var(--surface-2); }
 
 /* ---------- 상세 패널 ---------- */

@@ -176,3 +176,35 @@ def test_https_uses_host_prefixed_cookie(tmp_path: Path):
     c2 = TestClient(create_app(settings, db, start_poller=False), base_url="https://briefing.example.com")
     c2.cookies.set("nb_session", "ATTACKER")
     assert c2.get("/api/me").status_code == 401
+
+
+# --- 화면 파일 캐시: 배포 뒤 기자 브라우저가 옛 스크립트를 쓰지 않게 ----------------------------
+def test_static_scripts_are_revalidated(env):
+    app, *_ = env
+    c = TestClient(app)
+    for path in ("/static/app.js", "/static/app.css"):
+        r = c.get(path)
+        assert r.status_code == 200 and r.headers.get("cache-control") == "no-cache"
+
+
+def test_index_versions_asset_urls(env):
+    app, *_ = env
+    html = TestClient(app).get("/").text
+    assert "/static/app.js?v=" in html and "/static/app.css?v=" in html
+
+
+def test_inbox_summary_counts_share_one_snapshot(env):
+    from datetime import timedelta
+
+    from newsbot.db import now_iso
+    app, db, admin, reporter = env
+    old = (now() - timedelta(days=10)).isoformat(timespec="seconds")
+    for no, seen in (("R1", now_iso()), ("R2", now_iso()), ("R3", old)):
+        db.execute("""INSERT INTO disclosures(rcept_no, corp_code, corp_name, report_nm, rcept_dt, level, keyword,
+                      is_correction, watched, first_seen_at) VALUES(?, 'A', '회사', '제목', '20261201', 'red', '-', 0, 1, ?)""",
+                   (no, seen))
+    db.execute("INSERT INTO claims(rcept_no, user_id, claimed_at) VALUES('R1', ?, ?)", (reporter, now_iso()))
+    c = TestClient(app)
+    assert c.post("/api/login", json=GOOD).status_code == 200
+    n = c.get("/api/counts").json()
+    assert (n["red_all"], n["inbox_red"], n["inbox_red_unclaimed"]) == (3, 2, 1)

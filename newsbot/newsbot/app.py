@@ -350,6 +350,13 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
         host = (request.headers.get("host") or "").lower()  # 스킴까지 같아야 한다 (프록시 뒤면 uvicorn 이 반영)
         return bool(host) and origin == f"{request.url.scheme}://{host}"
 
+    def index_html() -> str:
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        for name in ("app.css", "app.js"):
+            v = int((STATIC / name).stat().st_mtime)
+            html = html.replace(f'"/static/{name}"', f'"/static/{name}?v={v}"')
+        return html
+
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         # 다른 사이트가 로그인한 기자의 쿠키를 빌려 상태를 바꾸는 요청(CSRF)을 막는다.
@@ -362,6 +369,9 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
                 db.log("csrf_block", f"{request.method} {path} origin={request.headers.get('origin', '')[:80]}")
                 return JSONResponse({"detail": "다른 사이트에서 보낸 요청은 받지 않습니다."}, status_code=403)
         resp: Response = await call_next(request)
+        # 화면 스크립트·스타일은 매번 바뀌었는지 확인한다 (캐시 지시가 없으면 브라우저가 옛 파일을 며칠씩 쓴다)
+        if path.startswith("/static/") and path.endswith((".js", ".css", ".webmanifest")):
+            resp.headers.setdefault("Cache-Control", "no-cache")
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "same-origin"
         resp.headers["X-Frame-Options"] = "DENY"
@@ -556,6 +566,22 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
                 w = w + ["d.level!='gray'"]
             row = db.one(f"SELECT COUNT(*) n FROM ({_feed_sql(user['id'])} WHERE {' AND '.join(w)})", tuple(p))
             out[split] = row["n"]
+        # 미확인 화면 첫 문장은 '미확인'과 같은 범위(최근 3일)로 센다. '중요' 목록은 기간 제한이 없어 숫자가 다르다
+        # 요약에 쓰는 숫자는 한 쿼리·같은 기준 시각으로 센다 (그 사이 수집이 끼거나 3일 경계를 넘어 어긋나지 않게).
+        # 확인하지 않은, 기록 등급이 아닌 공시만 먼저 걸러 세므로 기록이 쌓여도 가볍다
+        recent = (now() - timedelta(days=3)).isoformat(timespec="seconds")
+        row = db.one("""SELECT
+                COUNT(CASE WHEN d.first_seen_at >= :r THEN 1 END) inbox,
+                COUNT(CASE WHEN d.level='red' AND d.is_correction=0 THEN 1 END) red_all,
+                COUNT(CASE WHEN d.level='red' AND d.is_correction=0 AND d.first_seen_at >= :r THEN 1 END) inbox_red,
+                COUNT(CASE WHEN d.level='red' AND d.is_correction=0 AND d.first_seen_at >= :r
+                           AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.rcept_no=d.rcept_no) THEN 1 END) inbox_red_unclaimed
+            FROM disclosures d
+            WHERE d.level != 'gray'
+              AND NOT EXISTS (SELECT 1 FROM triage t WHERE t.rcept_no=d.rcept_no AND t.user_id=:u)""",
+                     {"r": recent, "u": user["id"]})
+        out.update({k: int(row[k]) for k in ("inbox", "red_all", "inbox_red", "inbox_red_unclaimed")})
+        out["red"] = out["red_all"]  # '중요' 숫자도 같은 스냅숏 값으로 (화면의 중요 링크와 오래된 건 안내가 어긋나지 않게)
         return out
 
     @app.post("/api/done/{rcept_no:path}")
@@ -1124,7 +1150,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     @app.get("/")
     def index():
-        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+        return HTMLResponse(index_html(), headers={"Cache-Control": "no-cache"})
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     if mcp_starlette is not None:

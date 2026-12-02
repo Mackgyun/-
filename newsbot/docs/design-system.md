@@ -1,4 +1,4 @@
-# 디자인 원칙 (v3, 2026-11)
+# 디자인 원칙 (v4, 2026-12)
 
 청년의사 브리핑 화면을 다시 설계하며 참고한 레퍼런스와, 실제로 적용한 결정을 정리합니다.
 
@@ -27,7 +27,7 @@
 - 숫자: 접수번호는 고정폭 글꼴, 시각·금액은 숫자 폭 고정(tabular-nums)
 
 ## 단축키
-J/K 이동 · Enter 열기 · E 확인 처리 · C 담당 · O 원문 · D 초안 · Z 실행 취소 · / 검색 · 1~6 목록 전환 · Ctrl K 또는 . 명령 팔레트 · Esc 닫기
+J/K 이동 · Enter 열기 · E 확인 처리 · C 담당 · O 원문 · D 초안 · Z 실행 취소(5초 안) · / 검색 · 1~9 목록 전환 · Ctrl K 또는 . 명령 팔레트 · Esc 닫기
 
 ## AI가 만든 티가 나는 화면 요소 걷어내기 (v3)
 
@@ -57,3 +57,23 @@ AI 코딩 도구가 만든 화면에 반복해서 나타나는 특징을 정리�
 - [Why every AI-built website looks the same (Tailwind indigo-500)](https://dev.to/alanwest/why-every-ai-built-website-looks-the-same-blame-tailwinds-indigo-500-3h2p)
 - [vibecodekit: AI slop design](https://vibecodekit.dev/ai-slop-design), [smoothui: AI design slop](https://smoothui.dev/blog/ai-design-slop)
 - [avoid-ai-design](https://github.com/funboy322/avoid-ai-design), [You don't have to make AI slop](https://matthewblode.com/blog/you-dont-have-to-make-ai-slop)
+
+## v4 부분 개선 (2026-12)
+
+전체를 바꾸지 않고, 비슷한 제품 조사에서 호평받은 패턴 가운데 지금 구조에 바로 맞는 것만 적용했습니다.
+
+| 바꾼 것 | 이유 | 레퍼런스 |
+| --- | --- | --- |
+| '일반' 등급 글자를 호박색에서 중립 회색으로. 빨강은 '중요'에만 | 거의 모든 줄이 색을 띠어 중요한 줄이 묻혔다. 색은 상태에만 | [Linear 리프레시](https://linear.app/now/behind-the-latest-design-refresh) "얻지 않은 주목을 다투지 않는다", [Sigma](https://www.sigmacomputing.com/blog/best-practices-dashboard-design-examples) |
+| 확인한 줄은 흐리게 + '확인함', 기록 등급 줄도 한 단계 흐리게 (모든 목록 같게) | 확인·담당·안 읽음을 한눈에 구분 | [Linear Inbox](https://linear.app/docs/inbox), [GitHub 알림함](https://docs.github.com/en/subscriptions-and-notifications/how-tos/viewing-and-triaging-notifications/managing-notifications-from-your-inbox) |
+| 출처 목록(식약처·국회 등) 안에서는 출처 태그를 반복하지 않음 | 같은 태그 50개는 정보가 아니라 잡음 | 같은 원칙 |
+| 미확인 첫 문장을 '최근 3일' 범위로 고침, 오래된 중요 공시는 따로 한 줄 안내 | '중요 327건'과 '미확인 0'이 한 화면에서 모순 | - |
+| 빈 화면에 조건을 밝히고 다음 행동 링크(중요 목록·전체 보기·출입처 설정) | "없음"만 보이면 고장으로 오해 | [NN/g 빈 상태](https://www.nngroup.com/articles/empty-state-interface-design/) |
+| 목록을 못 불러오면 회색 칸이 남지 않고 오류 문구 + 다시 시도 | 로딩 중·실패를 '없음'과 구분 | 같은 글 |
+| 다른 목록으로 옮기면 검색어를 비움 | 남은 검색어 때문에 새 목록이 비어 보였다 | [NN/g 표](https://www.nngroup.com/articles/data-tables/) (켜진 필터를 분명히) |
+| 마우스로 확인·담당하면 "다음엔 E 키로" 안내 (키마다 3번까지) | 단축키를 자연스럽게 익힘 | [NN/g 가속기](https://www.nngroup.com/articles/ui-accelerators/), [Superhuman 명령창](https://blog.superhuman.com/how-to-build-a-remarkable-command-palette/) |
+| 한국어 줄바꿈: 제목·문단에 `word-break: keep-all` + `overflow-wrap: break-word`, 제목은 `text-wrap: balance` | 휴대폰에서 어절 중간이 끊기지 않게 | [daleseo](https://daleseo.com/css-text-wrap/) |
+| AI 질문 예시를 공공데이터 조회(약가·응급실·감염병)까지 | 무엇을 물을 수 있는지 첫 화면에서 보이게 | [Perplexity 분석](https://aiuxplayground.com/teardowns/perplexity/citations) |
+| 화면 스크립트·스타일에 `Cache-Control: no-cache` | 배포 뒤 브라우저가 옛 파일을 며칠씩 쓰던 문제 | - |
+
+다음 후보(아직 적용 안 함): 미루기(H), 같은 사안 묶기, 알림 강도 모드·방해 금지 시간, AI 답변 문장별 출처 번호와 원문 발췌, '중요'·'내 출입처' 개수를 최근 기간으로 제한, 덜 쓰는 목록 접기.

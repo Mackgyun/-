@@ -6,16 +6,19 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const LV = { red: { label: "중요" }, yellow: { label: "일반" }, gray: { label: "기록" } };
 const SPLITS = {
-  inbox: { title: "미확인", empty: ["미확인 공시가 없습니다", "새 공시는 수집되는 대로 표시됩니다."], key: "1" },
-  red: { title: "중요", empty: ["미확인 중요 공시가 없습니다", "중요 공시는 알림으로도 발송됩니다."], key: "2" },
-  beat: { title: "내 출입처", empty: ["해당 공시가 없습니다", "출입처 기업과 키워드는 설정에서 지정합니다."], key: "3" },
-  unclaimed: { title: "담당 미지정", empty: ["담당 미지정 중요 공시가 없습니다", "최근 3일 기준입니다."], key: "4" },
+  inbox: { title: "미확인", empty: ["최근 3일 동안 확인할 공시가 없습니다", "새 공시는 수집되는 대로 여기에 나옵니다."],
+    next: [["중요 목록", "#s/red"], ["전체 보기", "#s/all"]], key: "1" },
+  red: { title: "중요", empty: ["확인하지 않은 중요 공시가 없습니다", "중요 공시는 알림으로도 발송됩니다."], next: [["전체 보기", "#s/all"]], key: "2" },
+  beat: { title: "내 출입처", empty: ["내 출입처에 해당하는 공시가 없습니다", "출입처 기업과 키워드는 설정에서 지정합니다."],
+    next: [["출입처 설정", "#settings"]], key: "3" },
+  unclaimed: { title: "담당 미지정", empty: ["최근 3일 동안 담당이 없는 중요 공시가 없습니다", "3일보다 오래된 중요 공시 가운데 확인하지 않은 것은 '중요' 목록에 있습니다."],
+    next: [["중요 목록", "#s/red"]], key: "4" },
   alio: { title: "알리오", empty: ["알리오 공시가 없습니다", "공공기관 공시는 6시간마다 수집합니다."], key: "5" },
   mfds: { title: "식약처", empty: ["식약처 소식이 없습니다", "회수·안전성서한·행정처분·공급중단·임상·허가를 10분마다 수집합니다."], key: "6" },
   assembly: { title: "국회", empty: ["국회 소식이 없습니다", "보건복지위 법안 발의·본회의 처리·보건의료 토론회를 10분마다 수집합니다."], key: "7" },
   gov: { title: "정부", empty: ["정부 소식이 없습니다", "복지부·식약처·질병청 입법예고와 정책뉴스를 수집합니다."], key: "8" },
   all: { title: "전체", empty: ["수집된 공시가 없습니다", "DART 인증키를 등록하면 수집을 시작합니다."], key: "9" },
-  mine: { title: "내 담당", empty: ["담당 공시가 없습니다", "공시를 선택한 뒤 C 키로 담당을 지정합니다."], key: "" },
+  mine: { title: "내 담당", empty: ["담당 공시가 없습니다", "공시를 선택한 뒤 C 키로 담당을 지정합니다."], next: [["미확인 보기", "#s/inbox"]], key: "" },
 };
 
 // 출처별 표기 (DART가 아닌 것은 회사 히스토리·실적 비교를 숨긴다)
@@ -69,6 +72,16 @@ const store = {
   get(k, d = null) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} },
 };
+
+// 마우스로 한 동작 뒤에 같은 일을 하는 키를 알려 준다 (키마다 3번까지)
+function keyHint(key, mouse) {
+  if (!mouse) return "";
+  const k = `hint:${key}`;
+  const n = Number(store.get(k) || 0);
+  if (n >= 3) return "";
+  store.set(k, String(n + 1));
+  return ` 다음엔 ${key} 키로 할 수 있습니다.`;
+}
 
 let toastTimer;
 function toast(msg, undo) {
@@ -174,6 +187,13 @@ function route() {
   if (h.startsWith("s/") && SPLITS[h.slice(2)]) {
     closeDetail(true);  // 뒤로 가기·목록 이동이면 상세(휴대폰에서는 전체 화면)를 닫는다
     const changed = state.split !== h.slice(2) || state.view !== "list";
+    // 다른 목록으로 옮기면 검색어를 비운다 (남아 있으면 새 목록이 비어 보인다). 명령 팔레트의 '공시 검색'만 예외
+    if (state.split !== h.slice(2) && !state.keepQuery) {
+      clearTimeout(state.searchTimer);  // 입력하고 0.25초 안에 옮겨도 옛 검색이 새 목록에 걸리지 않게
+      state.q = "";
+      $("#search").value = "";
+    }
+    state.keepQuery = false;
     state.split = h.slice(2);
     setView("list", h);
     if (changed || !state.items.length) loadList(true);
@@ -200,11 +220,15 @@ async function renderToday() {
   const c = state.counts.inbox !== undefined ? state.counts : await api("/api/counts");
   // 한 문장 요약 + 숫자 한 줄 (카드·알약 배지 없이)
   const story = el("p", { class: "story" });
-  if (c.red) {
-    story.append("미확인 중요 공시 ", el("b", { text: `${c.red}건` }));
-    story.append(c.unclaimed ? ` 중 ${c.unclaimed}건이 담당 미지정입니다.` : ". 모두 담당이 지정되어 있습니다.");
-  } else if (c.inbox) story.append(`미확인 중요 공시는 없습니다. 일반 공시 ${c.inbox}건이 남아 있습니다.`);
-  else story.append("미확인 공시가 없습니다.");
+  const red3 = c.inbox_red ?? 0, unc3 = c.inbox_red_unclaimed ?? 0;
+  if (red3) {
+    story.append("최근 3일 미확인 중요 공시 ", el("b", { text: `${red3}건` }));
+    story.append(unc3 ? ` 중 ${unc3}건이 담당 미지정입니다.` : ". 모두 담당이 있습니다.");
+  } else if (c.inbox) story.append(`최근 3일 미확인 중요 공시는 없습니다. 확인할 공시 ${c.inbox}건이 남아 있습니다.`);
+  else story.append("최근 3일 동안 확인할 공시가 없습니다.");
+  const older = (c.red_all ?? c.red ?? 0) - red3;  // 같은 쿼리에서 센 값끼리 뺀다
+  const olderNote = older > 0 ? el("p", { class: "older" }, `3일 지난 미확인 중요 공시 ${older}건은 `,
+    el("a", { href: "#s/red", text: "중요 목록" }), "에 있습니다.") : null;
   const fig = (label, n, href) => el("a", { class: "fig", href }, `${label} `, el("span", { class: "num", text: n }));
   const figs = [fig("미확인", c.inbox || 0, "#s/inbox"), fig("중요", c.red || 0, "#s/red"), fig("담당 미지정", c.unclaimed || 0, "#s/unclaimed"),
     fig("내 담당", c.mine || 0, "#s/mine"), fig("오늘 수집 중요", s.red || 0, "#s/all")];
@@ -212,6 +236,7 @@ async function renderToday() {
   // replaceChildren는 null을 "null" 글자로 넣으므로 빈 값은 빼고 넘긴다
   box.replaceChildren(...[
     story,
+    olderNote,
     el("p", { class: "figures" }, figs.flatMap((f, i) => (i ? [el("span", { class: "sep", "aria-hidden": "true", text: "·" }), f] : [f]))),
     s.briefing ? el("details", { class: "digest" },
       el("summary", { text: `정기 브리핑 ${s.briefing.slot.slice(11)}${s.briefing.model ? " (AI 요약)" : ""}` }),
@@ -239,8 +264,10 @@ function listQuery(before = "") {
 
 async function loadList(reset) {
   const feed = $("#feed");
+  const req = (state.listReq = (state.listReq || 0) + 1);  // 목록을 빨리 바꾸면 늦게 온 옛 응답은 버린다
   if (reset) {
     state.loading = true;
+    $("#more-btn").hidden = true;  // 옛 목록 기준으로 이어 붙이지 않게
     feed.replaceChildren(...Array.from({ length: 8 }, () => el("div", { class: "skeleton", "aria-hidden": "true" })));
     $("#empty").hidden = true;
     $("#list-title").textContent = SPLITS[state.split].title;
@@ -250,10 +277,27 @@ async function loadList(reset) {
   const before = lastItem ? `${lastItem.first_seen_at}|${lastItem.rcept_no}` : "";
   try {
     const { items } = await api(listQuery(before));
+    if (req !== state.listReq) return;
+    state.listFailed = false;
     state.items = reset ? items : [...state.items, ...items];
     if (reset) state.selected = -1;
     $("#more-btn").hidden = items.length < 50;
-  } finally { state.loading = false; }
+  } catch (err) {
+    if (req !== state.listReq) return;
+    if (reset) {
+      state.listFailed = true;
+      // 보이지 않는 옛 줄에 단축키가 먹지 않게, 더 보기도 옛 목록 기준으로 이어지지 않게 비운다
+      state.items = [];
+      state.selected = -1;
+      $("#more-btn").hidden = true;
+      feed.replaceChildren();
+      const empty = $("#empty");
+      empty.replaceChildren(el("strong", { text: "목록을 불러오지 못했습니다" }), el("span", { text: err.message || "연결을 확인하세요." }),
+        el("p", { class: "next" }, el("button", { class: "text-btn", type: "button", text: "다시 시도", onclick: () => loadList(true) })));
+      empty.hidden = false;
+    } else toast(err.message);
+    return;
+  } finally { if (req === state.listReq) state.loading = false; }
   renderList();
   loadCounts().then(renderListCount).catch(() => {});
   if (reset) renderToday().catch(() => {});
@@ -279,11 +323,11 @@ function rowFor(it, idx, fresh) {
   const unread = state.lastVisit && new Date(it.first_seen_at) > state.lastVisit && !it.done_at;
   // 행 안의 버튼은 마우스용. 키보드는 단축키(O·C·E)로 같은 동작을 하므로 탭 순서와 보조기술에서 뺀다
   const act = (label, title, fn) => el("button", { class: "icon-btn", type: "button", title, tabindex: "-1", "aria-hidden": "true",
-    onclick: (e) => { e.stopPropagation(); fn(); } }, label);
+    onclick: (e) => { e.stopPropagation(); fn(true); } }, label);
   const mine = it.claimed_by === state.me.id;
   return el("div", {
-    class: `item${unread ? " unread" : ""}${fresh ? " fresh" : ""}`, role: "option", id: `it-${idx}`, "data-id": it.rcept_no,
-    "aria-selected": idx === state.selected ? "true" : "false", style: it.done_at && state.split === "all" ? "opacity:.6" : "",
+    class: `item lv-${it.level}${unread ? " unread" : ""}${fresh ? " fresh" : ""}${it.done_at ? " done" : ""}`, role: "option",
+    id: `it-${idx}`, "data-id": it.rcept_no, "aria-selected": idx === state.selected ? "true" : "false",
     onclick: () => select(idx, true),
   },
     el("span", { class: `lv ${it.level}`, text: lv.label }),
@@ -291,13 +335,14 @@ function rowFor(it, idx, fresh) {
     el("span", { class: "title", text: it.report_nm, title: it.report_nm }),
     el("span", { class: "meta" },
       it.is_correction ? el("span", { class: "tag-s fix", text: "정정" }) : null,
-      SOURCE[it.source]?.tag ? el("span", { class: `tag-s ${it.source}`, text: SOURCE[it.source].tag }) : null,
+      SOURCE[it.source]?.tag && state.split !== it.source ? el("span", { class: `tag-s ${it.source}`, text: SOURCE[it.source].tag }) : null,
+      it.done_at ? el("span", { class: "seen", text: "확인함" }) : null,
       it.claimed_name ? el("span", { class: "claimed-by", title: `담당: ${it.claimed_name}` },
         el("span", { class: "avatar", text: initials(it.claimed_name) }), it.written_at ? "기사화" : "") : null,
       el("span", { class: "acts" },
         act("원문", "원문 보기 (O)", () => window.open(it.url, "_blank", "noopener")),
-        act(mine ? "해제" : "담당", mine ? "담당 해제 (C)" : "담당 지정 (C)", () => toggleClaim(it)),
-        it.done_at ? null : act("확인", "확인 처리 (E)", () => markDone(it))),
+        act(mine ? "해제" : "담당", mine ? "담당 해제 (C)" : "담당 지정 (C)", (mouse) => toggleClaim(it, mouse)),
+        it.done_at ? null : act("확인", "확인 처리 (E)", (mouse) => markDone(it, mouse))),
       el("time", { class: "time", datetime: it.first_seen_at, text: fmtTime(it.first_seen_at) })),
   );
 }
@@ -316,9 +361,12 @@ function renderList(freshIds = new Set()) {
   const empty = $("#empty");
   empty.hidden = state.items.length > 0;
   if (!state.items.length) {
-    const [t, s] = state.q ? ["검색 결과가 없습니다", "다른 기업명이나 단어로 검색하세요."] : SPLITS[state.split].empty;
-    empty.replaceChildren(
-      el("strong", { text: t }), el("span", { text: s }));
+    const [t, s] = state.q ? [`'${state.q}' 검색 결과가 없습니다`, "다른 기업명이나 단어로 검색하세요. 검색은 지금 목록 안에서만 합니다."]
+      : SPLITS[state.split].empty;
+    const next = state.q ? [] : (SPLITS[state.split].next || []);
+    empty.replaceChildren(el("strong", { text: t }), el("span", { text: s }),
+      ...(next.length ? [el("p", { class: "next" }, ...next.flatMap(([label, href], i) =>
+        [i ? el("span", { class: "sep", "aria-hidden": "true", text: "·" }) : null, el("a", { href, text: label })]).filter(Boolean))] : []));
   }
   renderListCount();
 }
@@ -334,10 +382,9 @@ function select(idx, open) {
 }
 
 $("#more-btn").addEventListener("click", () => loadList(false));
-let searchTimer;
 $("#search").addEventListener("input", (e) => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => { state.q = e.target.value.trim(); loadList(true); }, 250);
+  clearTimeout(state.searchTimer);
+  state.searchTimer = setTimeout(() => { state.q = e.target.value.trim(); loadList(true); }, 250);
 });
 $("#done-all").addEventListener("click", async () => {
   if (!state.items.length) return;
@@ -356,7 +403,7 @@ $("#done-all").addEventListener("click", async () => {
 // ---------- 동작: 확인·맡기 (즉시 반영 + 되돌리기) ----------
 const currentItem = () => state.detail || state.items[state.selected];
 
-async function markDone(it) {
+async function markDone(it, mouse = false) {
   if (!it || it.done_at) return;
   const idx = state.items.findIndex((x) => x.rcept_no === it.rcept_no);
   $(`.item[data-id="${CSS.escape(it.rcept_no)}"]`)?.classList.add("leaving");
@@ -373,18 +420,18 @@ async function markDone(it) {
   try {
     await api(`/api/done/${encodeURIComponent(it.rcept_no)}`, { method: "POST" });
     loadCounts().catch(() => {});
-    toast("확인 처리했습니다.", async () => { await api(`/api/done/${encodeURIComponent(it.rcept_no)}`, { method: "DELETE" }); await refreshAfterChange(it.rcept_no); });
+    toast(`확인 처리했습니다.${keyHint("E", mouse)}`, async () => { await api(`/api/done/${encodeURIComponent(it.rcept_no)}`, { method: "DELETE" }); await refreshAfterChange(it.rcept_no); });
   } catch (e) { toast(e.message); loadList(true); }
 }
 
-async function toggleClaim(it) {
+async function toggleClaim(it, mouse = false) {
   if (!it) return;
   const mine = it.claimed_by === state.me.id;
   if (it.claimed_by && !mine) { toast(`${it.claimed_name} 기자가 담당하고 있습니다.`); return; }
   try {
     await api(`/api/claims/${encodeURIComponent(it.rcept_no)}`, { method: mine ? "DELETE" : "POST" });
     const undo = async () => { await api(`/api/claims/${encodeURIComponent(it.rcept_no)}`, { method: mine ? "POST" : "DELETE" }); await refreshAfterChange(it.rcept_no); };
-    toast(mine ? "담당을 해제했습니다." : "담당으로 지정했습니다.", undo);
+    toast((mine ? "담당을 해제했습니다." : "담당으로 지정했습니다.") + keyHint("C", mouse), undo);
     await refreshAfterChange(it.rcept_no);
   } catch (e) { toast(e.message); }
 }
@@ -420,8 +467,8 @@ async function openDetail(id, quiet) {
     el("div", { class: "d-bar" },
       bar("✕", "닫기 (Esc)", () => closeDetail()),
       el("span", { class: "sp" }),
-      bar("확인 E", "확인 처리 (E)", () => markDone(d)),
-      bar(mine ? "해제 C" : "담당 C", other ? `담당: ${d.claimed_name}` : mine ? "담당 해제 (C)" : "담당 지정 (C)", () => toggleClaim(d), { disabled: other }),
+      bar("확인 E", "확인 처리 (E)", () => markDone(d, true)),
+      bar(mine ? "해제 C" : "담당 C", other ? `담당: ${d.claimed_name}` : mine ? "담당 해제 (C)" : "담당 지정 (C)", () => toggleClaim(d, true), { disabled: other }),
       bar("원문 O", "원문 보기 (O)", () => window.open(d.url, "_blank", "noopener")),
       bar("초안 D", state.me.llm_ready ? "초안 작성 (D)" : "AI 인증키 등록 후 사용 가능", () => (location.hash = `#draft/d/${encodeURIComponent(d.rcept_no)}`), { disabled: !state.me.llm_ready })),
     el("div", { class: "d-body" },
@@ -502,7 +549,7 @@ function commands(query) {
   ].filter(Boolean);
   const q = query.trim().toLowerCase();
   const hits = q ? list.filter((c) => c.label.toLowerCase().includes(q) || c.grp.includes(q)) : list;
-  if (q) hits.push({ grp: "검색", label: `공시 검색: ${query.trim()}`, run: () => { $("#search").value = query.trim(); state.q = query.trim(); if (location.hash === "#s/all") loadList(true); else location.hash = "#s/all"; } });
+  if (q) hits.push({ grp: "검색", label: `공시 검색: ${query.trim()}`, run: () => { $("#search").value = query.trim(); state.q = query.trim(); if (location.hash === "#s/all") loadList(true); else { state.keepQuery = true; location.hash = "#s/all"; } } });
   // AI 질문은 비용이 드므로 맨 끝에 둔다 (Enter 한 번에 질문이 나가지 않게)
   if (q && state.me?.llm_ready) hits.push({ grp: "AI", label: `AI에게 질문: ${query.trim()}`, run: () => { location.hash = "#ask"; setTimeout(() => sendQuestion(query.trim()), 50); } });
   return hits;
@@ -613,7 +660,8 @@ async function renderChats() {
   box.replaceChildren(...items.reverse().flatMap((c) => [el("div", { class: "bubble q", text: c.question }), answerBubble(c.answer, c.trace)]));
   if (!items.length) {
     box.append(el("div", { class: "examples" }, el("p", { class: "muted small", text: "질문 예" }),
-      el("ul", { class: "text-list" }, ["이번 주 기술이전 공시 목록", "서울대병원 2025년 의료수익 전년 대비", "유한양행 2025년 매출액과 영업이익"].map((q) =>
+      el("ul", { class: "text-list" }, ["이번 주 기술이전 공시 목록", "유한양행 최근 3년 행보", "키트루다 상한금액과 사용금액", "지금 서울 응급실 진료 제한 있는 곳",
+        "올해 백일해 월별 발생 추이", "이번 달 식약처 회수 명령"].map((q) =>
         el("li", {}, el("button", { class: "text-btn", type: "button", text: q, onclick: () => sendQuestion(q) }))))));
   }
   box.lastElementChild?.scrollIntoView({ block: "end" });
@@ -1082,8 +1130,12 @@ async function refresh() {
   if (!state.me || document.hidden) return;
   try {
     await loadCounts();
-    if (state.view !== "list" || state.q || state.loading) return;
+    if (state.view !== "list" || state.loading) return;
+    if (state.listFailed) { await loadList(true); return; }
+    if (state.q) return;
+    const req = state.listReq;
     const { items } = await api(listQuery());
+    if (req !== state.listReq) return;
     const known = new Set(state.items.map((i) => i.rcept_no));
     const fresh = items.filter((i) => !known.has(i.rcept_no));
     if (!fresh.length) return;
