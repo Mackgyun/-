@@ -234,7 +234,7 @@ async def _recall(c: GovClient):
 def _recall_row(v: dict, rules: Rules) -> dict | None:
     corp, seq = v.get("ENTRPS") or "", v.get("ITEM_SEQ") or ""
     # 자진 회수는 명령일이 비어 있을 수 있어 다른 날짜 필드로 (필드 이름은 API 명세의 날짜 항목들)
-    date = _first_date(v, "RECALL_COMMAND_DATE", *sorted(k for k in v if k.endswith(("_DATE", "_DT")) and k != "RECALL_COMMAND_DATE"))
+    date = _first_date(v, "RECALL_COMMAND_DATE", *sorted(k for k in v if k.endswith(("_DATE", "_DT", "_YMD")) and k != "RECALL_COMMAND_DATE"))
     forced = (v.get("ENFRC_YN") or "").upper() == "Y"
     watched = rules.is_watched(company_key(corp))
     # 보건용 마스크(의약외품) 성능 부적합 회수는 잦고 기사 가치가 낮아 감시 기업이 아니면 일반으로
