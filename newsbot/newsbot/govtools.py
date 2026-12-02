@@ -107,7 +107,7 @@ class GovLookup:
                         "ingredient_code": code, "year_month": ym,
                         "rows_read": len(rows), "rows_total": total, "complete": not partial,
                         ("partial_amount_krw" if partial else "total_amount_krw"): round(amt),
-                        "total_quantity": round(qty), "top_diseases": [{"disease": k, "amount_krw": round(v)} for k, v in top],
+                        ("partial_quantity" if partial else "total_quantity"): round(qty), "top_diseases": [{"disease": k, "amount_krw": round(v)} for k, v in top],
                         "note": ("일부 행만 읽은 합계입니다. 전체 합계로 쓰지 마세요. " if partial else "")
                                 + "건강보험·의료급여 합계. 심평원 공개 자료는 약 1년 늦게 올라옵니다."}
             return {"error": f"성분코드 {code}의 사용량 자료를 찾지 못했습니다 (조회한 달: {', '.join(months[:3])} 등)."}
@@ -218,7 +218,8 @@ class GovLookup:
             notes = [{"hospital": it.findtext("dutyName"), "message": it.findtext("symBlkMsg"),
                       "type": it.findtext("symBlkMsgTyp"), "until": it.findtext("symBlkEndDtm")} for it in msgs.iter("item")]
             total = int(beds.findtext(".//totalCount") or 0)
-            complete = total <= len(hospitals) and len(notes) <= 60
+            msg_total = int(msgs.findtext(".//totalCount") or 0)
+            complete = total <= len(hospitals) and msg_total <= len(notes) and len(notes) <= 60
             return {"source": "국립중앙의료원 응급의료기관 정보(실시간)", "region": f"{sido} {sigungu}".strip(),
                     "hospitals": hospitals, "restriction_messages": notes[:60], "complete": complete,
                     "note": None if complete else "일부 병원·메시지만 보여 줍니다. 시군구를 지정해 다시 조회하세요."}

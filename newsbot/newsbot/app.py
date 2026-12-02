@@ -340,15 +340,15 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
         """브라우저가 붙이는 Sec-Fetch-Site·Origin 으로 우리 화면에서 보낸 요청인지 본다.
         둘 다 없으면(브라우저 밖 도구) 쿠키 정책에 맡긴다."""
         site = request.headers.get("sec-fetch-site")
-        if site:
-            return site in ("same-origin", "none")
+        if site and site not in ("same-origin", "none"):
+            return False
         origin = (request.headers.get("origin") or "").lower()
         if not origin:
             return True
         if origin == public_origin:
             return True
-        host = (request.headers.get("host") or "").lower()
-        return bool(host) and urlsplit(origin).netloc == host
+        host = (request.headers.get("host") or "").lower()  # 스킴까지 같아야 한다 (프록시 뒤면 uvicorn 이 반영)
+        return bool(host) and origin == f"{request.url.scheme}://{host}"
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -399,16 +399,19 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     @app.post("/api/login")
     def login(body: LoginIn, request: Request, response: Response):
-        ip = client_ip(request)
-        if limiter.locked(body.username, ip):
-            raise HTTPException(429, "로그인 실패가 많아 10분 동안 잠겼습니다.")
-        user = auth.authenticate(db, body.username, body.password)
-        if not user:
-            limiter.fail(body.username, ip)
-            db.log("login_fail", body.username[:40])
-            raise HTTPException(401, "아이디 또는 비밀번호가 맞지 않습니다.")
-        limiter.reset(body.username, ip)
-        _set_cookie(response, auth.create_session(db, user["id"]))
+        with limiter.attempt(body.username, client_ip(request)) as att:
+            if att.locked:
+                raise HTTPException(429, "로그인 실패가 많아 10분 동안 잠겼습니다.")
+            user = auth.authenticate(db, body.username, body.password)
+            if not user:
+                att.failed()
+                db.log("login_fail", body.username[:40])
+                raise HTTPException(401, "아이디 또는 비밀번호가 맞지 않습니다.")
+            att.succeeded()
+        try:
+            _set_cookie(response, auth.create_session(db, user["id"], user["auth_epoch"]))
+        except PermissionError as e:
+            raise HTTPException(401, str(e)) from e
         return {"ok": True}
 
     @app.post("/api/register")
@@ -892,16 +895,19 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     @app.post("/api/device/login")
     def device_login(body: DeviceLoginIn, request: Request):
-        ip = client_ip(request)
-        if limiter.locked(body.username, ip):
-            raise HTTPException(429, "로그인 실패가 많아 10분 동안 잠겼습니다.")
-        user = auth.authenticate(db, body.username, body.password)
-        if not user:
-            limiter.fail(body.username, ip)
-            db.log("login_fail", f"device:{body.username[:40]}")
-            raise HTTPException(401, "아이디 또는 비밀번호가 맞지 않습니다.")
-        limiter.reset(body.username, ip)
-        token = pusher.add_device(user["id"], body.name)
+        with limiter.attempt(body.username, client_ip(request)) as att:
+            if att.locked:
+                raise HTTPException(429, "로그인 실패가 많아 10분 동안 잠겼습니다.")
+            user = auth.authenticate(db, body.username, body.password)
+            if not user:
+                att.failed()
+                db.log("login_fail", f"device:{body.username[:40]}")
+                raise HTTPException(401, "아이디 또는 비밀번호가 맞지 않습니다.")
+            att.succeeded()
+        try:
+            token = pusher.add_device(user["id"], body.name, user["auth_epoch"])
+        except PermissionError as e:
+            raise HTTPException(401, str(e)) from e
         db.log("device", f"login user {user['id']} ({body.name[:40]})")
         return {"token": token, "display_name": user["display_name"], "last_id": pusher.last_alert_id(user["id"]),
                 "alert_mode": settings.alert_mode}
@@ -917,6 +923,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
             if items or loop.time() >= deadline or await request.is_disconnected():
                 break
             await asyncio.sleep(1.5)
+        device_from(request)  # 기다리는 사이 연결이 끊겼으면(재설정·비활성화) 알림을 넘기지 않는다
         return {"items": items, "last_id": items[-1]["id"] if items else after,
                 "display_name": user["display_name"], "alert_mode": settings.alert_mode}
 
@@ -966,9 +973,10 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
     def admin_set_active(user_id: int, active: int, user: dict = Depends(admin_user)):
         if user_id == user["id"]:
             raise HTTPException(400, "자기 자신은 비활성화할 수 없습니다.")
-        db.execute("UPDATE users SET active=? WHERE id=?", (1 if active else 0, user_id))
-        if not active:  # 웹·PC 알림 프로그램·AI 커넥터 연결을 모두 끊는다 (다시 켜도 예전 연결은 되살아나지 않음)
-            auth.revoke_all(db, user_id)
+        if active:
+            db.execute("UPDATE users SET active=1 WHERE id=?", (user_id,))
+        else:  # 끄기와 연결 끊기(웹·PC 알림 프로그램·AI 커넥터)를 한 트랜잭션으로. 다시 켜도 예전 연결은 되살아나지 않음
+            auth.revoke_all(db, user_id, active=0)
         return {"ok": True}
 
     @app.post("/api/admin/users/{user_id}/limit")
@@ -1077,16 +1085,19 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
             user = auth.session_user(db, request.cookies.get(cookie))
             if not user:
                 username = str(form.get("username", ""))
-                ip = client_ip(request)
-                if limiter.locked(username, ip):
-                    return HTMLResponse(consent_page(pending, None, "로그인 실패가 많아 10분 동안 잠겼습니다."), 429)
-                user = auth.authenticate(db, username, str(form.get("password", "")))
-                if not user:
-                    limiter.fail(username, ip)
-                    db.log("login_fail", f"mcp {username[:40]}")
-                    return HTMLResponse(consent_page(pending, None, "아이디 또는 비밀번호가 맞지 않습니다."), 401)
-                limiter.reset(username, ip)
-            return RedirectResponse(oauth.approve(req_id, user["id"]), status_code=302)
+                with limiter.attempt(username, client_ip(request)) as att:
+                    if att.locked:
+                        return HTMLResponse(consent_page(pending, None, "로그인 실패가 많아 10분 동안 잠겼습니다."), 429)
+                    user = auth.authenticate(db, username, str(form.get("password", "")))
+                    if not user:
+                        att.failed()
+                        db.log("login_fail", f"mcp {username[:40]}")
+                        return HTMLResponse(consent_page(pending, None, "아이디 또는 비밀번호가 맞지 않습니다."), 401)
+                    att.succeeded()
+            back = oauth.approve(req_id, user["id"], user.get("auth_epoch"))
+            if not back:
+                return HTMLResponse(consent_page(None, None), status_code=410)
+            return RedirectResponse(back, status_code=302)
 
         @app.get("/api/mcp")
         def mcp_info(user: dict = Depends(current_user)):

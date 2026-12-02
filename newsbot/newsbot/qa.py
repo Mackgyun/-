@@ -42,8 +42,9 @@ def _disc_out(r: dict) -> dict:
 
 
 TOOL_TIMEOUT = 200  # 초. 심평원 재시도(60초×3 + 대기)보다 길게
-_RUN = re.compile(r"\d[\d,]*(?:\.\d+)?")
-_GROUPED = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?")
+# 부호(앞이 숫자가 아닐 때만) + '1,234,567' 처럼 쉼표 규칙에 맞는 수 또는 쉼표 없는 수.
+# '1,000,2,000' → 1,000 과 2,000, '2100556,2105556' → 두 수, '2026-12-01' 의 '-' 는 부호가 아님
+_NUM_TOKEN = re.compile(r"(?<![\d.])([-−])?(\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?)")
 CHECK_MARK = "\n\n확인 필요: "
 
 
@@ -52,14 +53,12 @@ def _numbers(text: str) -> list[tuple[str, str]]:
     '1,234,567' 은 하나의 수, '2100556,2105556' 처럼 쉼표 규칙에 맞지 않으면 쉼표마다 나눈다.
     비교용 모양은 쉼표를 빼고 소수점 아래 끝의 0을 지운다 (12345.0 → 12345, 1.50 → 1.5)."""
     out = []
-    for m in _RUN.finditer(text or ""):
-        tok = m.group().rstrip(",")
-        parts = [tok] if _GROUPED.fullmatch(tok) else [p for p in tok.split(",") if p]
-        for p in parts:
-            plain = p.replace(",", "")
-            if "." in plain:
-                plain = plain.rstrip("0").rstrip(".")
-            out.append((p, plain))
+    for m in _NUM_TOKEN.finditer(text or ""):
+        sign, body = m.group(1), m.group(2)
+        plain = body.replace(",", "")
+        if "." in plain:
+            plain = plain.rstrip("0").rstrip(".")
+        out.append(((sign or "") + body, ("-" if sign else "") + plain))
     return out
 
 
@@ -71,11 +70,13 @@ def unverified_numbers(answer: str, trace: list[dict], question: str = "") -> li
     """
     src = {plain for t in trace for _, plain in _numbers(str(t.get("output", "")))}
     src |= {plain for _, plain in _numbers(question)}
+    src_abs = {p.lstrip("-") for p in src}  # '손실 12,345억'처럼 부호 없이 쓴 음수는 통과, 부호를 붙였으면 부호까지 같아야 함
     out = []
     for shown, plain in _numbers(answer):
-        if "," not in shown and len(plain.split(".")[0]) < 5:
+        if "," not in shown and len(plain.lstrip("-").split(".")[0]) < 5:
             continue
-        if plain in src or shown in out:
+        ok = plain in src if plain.startswith("-") else plain in src_abs
+        if ok or shown in out:
             continue
         out.append(shown)
     return out

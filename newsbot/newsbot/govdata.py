@@ -58,9 +58,15 @@ def company_key(name: str) -> str:
 
 
 def _ymd(value: Any) -> str:
-    """'2026-11-23', '20261123111140', '2026.11.23.' → '20261123' (없으면 '')."""
+    """'2026-11-23', '20261123111140', '2026.11.23.' → '20261123' (없거나 달력에 없는 날짜면 '')."""
     digits = re.sub(r"\D", "", str(value or ""))
-    return digits[:8] if len(digits) >= 8 else ""
+    if len(digits) < 8:
+        return ""
+    try:
+        datetime.strptime(digits[:8], "%Y%m%d")
+    except ValueError:
+        return ""
+    return digits[:8]
 
 
 def _clip(text: Any, n: int) -> str:
@@ -85,7 +91,7 @@ def redact_keys(text: str, *keys: str) -> str:
         if k:
             for form in {k, quote(k, safe=""), quote_plus(k, safe="")}:
                 text = re.sub(re.escape(form), "<KEY>", text, flags=re.I)
-    return re.sub(r"(servicekey|key|crtfc_key)=[^&\s'\"]+", r"\1=<KEY>", text, flags=re.I)
+    return re.sub(r"(?<![A-Za-z0-9_])(servicekey|key|crtfc_key)=[^&\s'\"]+", r"\1=<KEY>", text, flags=re.I)
 
 
 class GovClient:
@@ -160,9 +166,14 @@ class GovClient:
     async def data_go_all(self, path: str, rows: int = 100, max_pages: int = 60, **params) -> list[dict]:
         """정렬 순서가 없는 API를 처음부터 끝까지 읽는다 (건수가 적은 API, 또는 필터로 좁힌 경우)."""
         total, out = await self.data_go(path, 1, rows, **params)
-        for p in range(2, min(max_pages, math.ceil(total / rows)) + 1):
-            out += (await self.data_go(path, p, rows, **params))[1]
-        if total > rows * max_pages:
+        page = 1
+        while len(out) < total and page < max_pages:
+            page += 1
+            got = (await self.data_go(path, page, rows, **params))[1]
+            if not got:
+                break
+            out += got
+        if len(out) < total:
             self.notes.append(f"{len(out):,}/{total:,}건만 읽음")
         return out
 
@@ -380,15 +391,17 @@ HEALTH_LAWS = ("의료법", "약사법", "건강보험", "의료기기", "감염
 async def _notice(c: GovClient):
     q = {"reqFrom": (now() - timedelta(days=c.days_back(14, 30))).strftime("%Y%m%d"), "reqTo": now().strftime("%Y%m%d")}
     rows: list[dict] = []
+    total = 0
     for page in range(1, 11):  # 100건씩, 전체 건수만큼 (최대 10쪽)
         root = await c.data_go_xml("1741000/ApiPblancLgsltService/getApiPblancLgsltList", pageNo=page, pageSize=100, **q)
         got = [{ch.tag: (ch.text or "").strip() for ch in it} for it in root.iter("item")]
         rows += got
         total = int(root.findtext(".//totalCount") or 0)
-        if len(got) < 100 or (total and len(rows) >= total):
+        # 전체 건수를 알면 그만큼, 모르면 한 쪽이 덜 찼을 때 멈춘다
+        if not got or (len(rows) >= total if total else len(got) < 100):
             break
-    else:
-        c.notes.append(f"관보 {len(rows):,}건까지만 읽음")
+    if total and len(rows) < total:
+        c.notes.append(f"관보 {len(rows):,}/{total:,}건만 읽음")
     return [r for r in rows if r.get("cntntSj", "").startswith(HEALTH_AGENCIES)
             or any(w in r.get("cntntSj", "") for w in HEALTH_LAWS)]
 
@@ -415,7 +428,7 @@ async def _policy_news(c: GovClient):
 
 def _policy_news_row(v: dict, rules: Rules) -> dict | None:
     d = re.match(r"(\d{2})/(\d{2})/(\d{4})", v.get("ApproveDate") or "")
-    date = f"{d.group(3)}{d.group(1)}{d.group(2)}" if d else _ymd(v.get("ApproveDate"))
+    date = _ymd(f"{d.group(3)}{d.group(1)}{d.group(2)}") if d else _ymd(v.get("ApproveDate"))
     if not date:  # 날짜를 못 읽은 기사를 오늘 소식으로 넣지 않는다
         raise ValueError(f"정책뉴스 날짜 형식: {v.get('ApproveDate')!r}")
     sub = re.sub(r"<[^>]+>", " ", v.get("SubTitle1") or "")
@@ -515,7 +528,7 @@ class GovCollector:
                 if last and now() - datetime.fromisoformat(last) < timedelta(minutes=feed.every_min - 1):
                     continue
                 # 무거운 피드가 방금 실패했으면 매 수집마다 다시 두드리지 않고 30분 쉰다
-                if failed_at and now() - datetime.fromisoformat(failed_at) < timedelta(minutes=min(feed.every_min, 30) - 1):
+                if failed_at and now() - datetime.fromisoformat(failed_at) < timedelta(minutes=29):
                     continue
             self.client.notes = []
             self.client.since = datetime.fromisoformat(last) if last else None
@@ -523,11 +536,13 @@ class GovCollector:
                 raw = await feed.fetch(self.client)
                 rows, added, bad = self._ingest(feed, raw)
                 new_rows += rows
-                head = "일부만 수집" if self.client.notes else "정상"
+                head = "일부만 수집" if (self.client.notes or bad) else "정상"
                 extra = "".join(f" · {n}" for n in self.client.notes) + (f" · 형식 오류 {bad}건" if bad else "")
                 status[feed.key] = f"{head} · {added}건 추가{extra}"
                 if raw and bad == len(raw):  # 받은 것을 하나도 못 읽었으면 정상이 아니다
                     status[feed.key] = f"오류: 받은 {bad}건을 모두 읽지 못함 (형식 변경?)"
+                if bad:
+                    # 못 읽은 건이 있으면 '마지막 성공'을 앞당기지 않는다 → 다음 수집이 그 기간을 다시 훑는다
                     self.db.set(fail_key, now_iso())
                 else:
                     self.db.set(last_key, now_iso())
@@ -556,7 +571,8 @@ class GovCollector:
                 r = feed.convert(v, self.rules)
             except Exception as e:  # noqa: BLE001 - 형식이 다른 한 건 때문에 피드 전체가 멈추지 않게
                 bad += 1
-                self.db.log("error", f"gov {feed.key} convert: {e!r}"[:300])
+                msg = redact_keys(repr(e), self.client.dg_key, self.client.na_key)
+                self.db.log("error", f"gov {feed.key} convert: {msg}"[:300])
                 continue
             if not r:
                 continue
@@ -585,6 +601,6 @@ class GovCollector:
             added += 1
             if not quiet:
                 alerts.append(row)
-        if first:
+        if first and (added or not raw or bad < len(raw)):  # 하나도 못 읽은 첫 수집은 '처음'으로 치지 않는다
             self.db.set(boot_key, today)
         return alerts, added, bad

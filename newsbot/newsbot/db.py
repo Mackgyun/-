@@ -273,6 +273,8 @@ MIGRATIONS = [
     ("disclosures", "alerted_at", "TEXT"),
     # 기업 구독의 알림 범위: red = 중요 공시만, all = 정정공시를 뺀 모든 공시
     ("subscriptions", "levels", "TEXT NOT NULL DEFAULT 'red'"),
+    # 로그인 세대: 비밀번호 재설정·비활성화 때 1씩 올린다. 그 전에 시작한 로그인으로는 새 세션·토큰을 못 만든다
+    ("users", "auth_epoch", "INTEGER NOT NULL DEFAULT 0"),
 ]
 BACKFILL = {
     ("disclosures", "alerted_at"): "UPDATE disclosures SET alerted_at='migrated' WHERE alerted_at IS NULL",

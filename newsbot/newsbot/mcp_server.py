@@ -107,8 +107,9 @@ class OAuthProvider:
                 "client_name": info.get("client_name") or "이름 없는 앱",
                 "redirect_host": urlparse(str(params.redirect_uri)).hostname or ""}
 
-    def approve(self, req_id: str, user_id: int) -> str | None:
-        """허용: 인가 코드를 만들고 클라이언트로 돌아갈 주소를 준다."""
+    def approve(self, req_id: str, user_id: int, epoch: int | None = None) -> str | None:
+        """허용: 인가 코드를 만들고 클라이언트로 돌아갈 주소를 준다.
+        epoch: 로그인을 확인한 순간의 로그인 세대 (그 사이 재설정·비활성화됐으면 None)."""
         req = self.pending(req_id)
         if not req:
             return None
@@ -120,9 +121,14 @@ class OAuthProvider:
                                  redirect_uri=p.redirect_uri,
                                  redirect_uri_provided_explicitly=p.redirect_uri_provided_explicitly,
                                  resource=p.resource, subject=str(user_id))
-        self.db.execute("DELETE FROM oauth_codes WHERE expires_at < ?", (time.time(),))
-        self.db.execute("INSERT INTO oauth_codes(code_hash, user_id, data_json, expires_at) VALUES(?,?,?,?)",
-                        (_hash(code), user_id, data.model_dump_json(exclude={"code"}), data.expires_at))
+        from .auth import still_valid
+
+        with self.db.tx() as c:
+            if not still_valid(c, user_id, epoch):
+                return None
+            c.execute("DELETE FROM oauth_codes WHERE expires_at < ?", (time.time(),))
+            c.execute("INSERT INTO oauth_codes(code_hash, user_id, data_json, expires_at) VALUES(?,?,?,?)",
+                      (_hash(code), user_id, data.model_dump_json(exclude={"code"}), data.expires_at))
         return construct_redirect_uri(str(p.redirect_uri), code=code, state=p.state)
 
     def deny(self, req_id: str) -> str | None:
@@ -144,10 +150,27 @@ class OAuthProvider:
             return None
         return AuthorizationCode(code=authorization_code, **data)
 
-    def _issue(self, client_id: str, user_id: int, scopes: list[str], resource: str | None) -> OAuthToken:
+    def _issue(self, client_id: str, user_id: int, scopes: list[str], resource: str | None,
+               consume: tuple[str, str] | None = None) -> OAuthToken:
+        """토큰을 만든다. consume=(표, 해시): 인가 코드나 새로고침 토큰을 같은 트랜잭션에서 지우고,
+        이미 없으면(한 번 썼거나 연결 끊기·재설정으로 지워졌으면) 만들지 않는다."""
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(40)
         ah, rh, t = _hash(access), _hash(refresh), int(time.time())
         with self.db.tx() as c:
+            if consume:
+                table, h = consume
+                if table == "oauth_codes":
+                    gone = c.execute("DELETE FROM oauth_codes WHERE code_hash=?", (h,)).rowcount
+                else:
+                    row = c.execute("SELECT pair_hash FROM oauth_tokens WHERE token_hash=? AND kind='refresh'",
+                                    (h,)).fetchone()
+                    gone = c.execute("DELETE FROM oauth_tokens WHERE token_hash=?", (h,)).rowcount
+                    if row and row["pair_hash"]:
+                        c.execute("DELETE FROM oauth_tokens WHERE token_hash=?", (row["pair_hash"],))
+                if not gone:
+                    raise TokenError("invalid_grant", "이미 사용했거나 만료·해지된 코드입니다")
+            if not c.execute("SELECT 1 FROM users WHERE id=? AND active=1", (user_id,)).fetchone():
+                raise TokenError("invalid_grant", "비활성 계정입니다")
             c.execute("""INSERT INTO oauth_tokens(token_hash, kind, user_id, client_id, scopes, resource, expires_at,
                          pair_hash, created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
                       (ah, "access", user_id, client_id, " ".join(scopes), resource, t + ACCESS_SECONDS, rh, now_iso()))
@@ -161,14 +184,12 @@ class OAuthProvider:
 
     async def exchange_authorization_code(self, client: OAuthClientInformationFull,
                                           authorization_code: AuthorizationCode) -> OAuthToken:
-        # 한 번만 쓸 수 있게 먼저 지운다
-        if not self.db.execute("DELETE FROM oauth_codes WHERE code_hash=?", (_hash(authorization_code.code),)):
-            raise TokenError("invalid_grant", "이미 사용했거나 만료된 코드입니다")
+        # 코드 지우기와 토큰 만들기를 한 트랜잭션으로 (한 번만 쓰기, 연결 끊기와 엇갈려도 토큰이 남지 않게)
         user_id = int(authorization_code.subject or 0)
-        if not self._active(user_id):
-            raise TokenError("invalid_grant", "비활성 계정입니다")
+        tok = self._issue(client.client_id, user_id, authorization_code.scopes, authorization_code.resource,
+                          consume=("oauth_codes", _hash(authorization_code.code)))
         self.db.log("mcp_connect", f"user={user_id} client={client.client_name or client.client_id}")
-        return self._issue(client.client_id, user_id, authorization_code.scopes, authorization_code.resource)
+        return tok
 
     def _active(self, user_id: int) -> bool:
         return bool(self.db.one("SELECT 1 FROM users WHERE id=? AND active=1", (user_id,)))
@@ -188,9 +209,9 @@ class OAuthProvider:
 
     async def exchange_refresh_token(self, client: OAuthClientInformationFull, refresh_token: RefreshToken,
                                      scopes: list[str]) -> OAuthToken:
-        await self.revoke_token(refresh_token)  # 새로고침 토큰은 매번 교체
+        # 새로고침 토큰은 매번 교체. 지우기와 새로 만들기를 한 트랜잭션으로 (동시에 두 번 써도 하나만 성공)
         return self._issue(client.client_id, int(refresh_token.subject or 0), scopes or refresh_token.scopes,
-                           refresh_token.resource)
+                           refresh_token.resource, consume=("oauth_tokens", _hash(refresh_token.token)))
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         row = self._token_row(token, "access")

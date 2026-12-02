@@ -98,10 +98,15 @@ class Pusher:
         self.db.execute("DELETE FROM push_subs WHERE endpoint=?", (endpoint,))
 
     # --- PC 알림 프로그램 ------------------------------------------------
-    def add_device(self, user_id: int, name: str) -> str:
+    def add_device(self, user_id: int, name: str, epoch: int | None = None) -> str:
+        from .auth import still_valid
+
         token = "nbd_" + secrets.token_urlsafe(32)
-        self.db.execute("INSERT INTO devices(token_hash, user_id, name, created_at) VALUES(?,?,?,?)",
-                        (_hash(token), user_id, name.strip()[:60] or "PC", now_iso()))
+        with self.db.tx() as c:
+            if not still_valid(c, user_id, epoch):  # 비밀번호 확인 뒤 재설정·비활성화됐으면 만들지 않는다
+                raise PermissionError("로그인 정보가 바뀌었습니다. 다시 로그인하세요.")
+            c.execute("INSERT INTO devices(token_hash, user_id, name, created_at) VALUES(?,?,?,?)",
+                      (_hash(token), user_id, name.strip()[:60] or "PC", now_iso()))
         return token
 
     def device_user(self, token: str | None) -> dict | None:

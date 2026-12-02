@@ -65,8 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         pw = _ask_password()
         if not pw:
             return 1
-        db.execute("UPDATE users SET pw_hash=? WHERE id=?", (auth.hash_password(pw), user["id"]))
-        auth.revoke_all(db, user["id"])
+        auth.revoke_all(db, user["id"], pw_hash=auth.hash_password(pw))  # 비밀번호 변경과 연결 끊기를 한 번에
         print("비밀번호를 바꿨습니다. 웹·PC 알림 프로그램·AI 커넥터 연결이 모두 끊겼습니다.")
         return 0
 
