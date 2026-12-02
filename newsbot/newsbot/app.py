@@ -421,7 +421,10 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         db.execute("INSERT OR IGNORE INTO subscriptions(user_id, kind, value) VALUES(?, 'watch', '')", (user_id,))
-        _set_cookie(response, auth.create_session(db, user_id))
+        try:  # 가입과 자동 로그인 사이에 관리자가 재설정·비활성화했으면 세션을 만들지 않는다
+            _set_cookie(response, auth.create_session(db, user_id, 0))
+        except PermissionError as e:
+            raise HTTPException(409, "가입은 됐지만 로그인할 수 없는 상태입니다. 관리자에게 문의하세요.") from e
         return {"ok": True}
 
     @app.post("/api/logout")

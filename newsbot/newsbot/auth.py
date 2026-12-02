@@ -77,12 +77,13 @@ class LoginLimiter:
             return 0
         return count
 
-    def _prune(self, t: float) -> None:
-        if len(self._fails) < self.MAX_KEYS:
+    def _prune(self, t: float, room: int) -> None:
+        """새로 넣을 room 개 자리를 남기고 상한을 지킨다."""
+        if len(self._fails) + room <= self.MAX_KEYS:
             return
         for k in [k for k, (_, since) in self._fails.items() if t - since >= LOCK_SECONDS]:
             del self._fails[k]
-        while len(self._fails) >= self.MAX_KEYS:  # 그래도 많으면 가장 오래된 것부터
+        while self._fails and len(self._fails) + room > self.MAX_KEYS:  # 그래도 많으면 가장 오래된 것부터
             del self._fails[min(self._fails, key=lambda k: self._fails[k][1])]
 
     def attempt(self, username: str, ip: str) -> "_Attempt":
@@ -105,7 +106,7 @@ class LoginLimiter:
                 else:
                     self._pending.pop(k, None)
             if failed:
-                self._prune(t)
+                self._prune(t, sum(1 for k, _ in keys if k not in self._fails))
                 for k, _ in keys:
                     self._fails[k] = (self._count(k, t) + 1, t)
             else:  # 로그인 성공: 이 IP의 연속 실패만 지운다 (아이디 전체 기록은 시간이 지나야 풀린다)
@@ -230,7 +231,8 @@ def create_invite(db: Database, created_by: int | None, role: str = "reporter") 
 
 
 def redeem_invite(db: Database, code: str, username: str, display_name: str, password: str) -> int:
-    """초대 코드로 가입. 실패하면 ValueError(사용자에게 보여줄 문구)."""
+    """초대 코드로 가입. 실패하면 ValueError(사용자에게 보여줄 문구).
+    새 계정의 로그인 세대는 0 이다 (가입 직후 세션은 create_session(db, id, 0) 으로 만든다)."""
     problem = validate_password(password)
     if problem:
         raise ValueError(problem)

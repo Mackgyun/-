@@ -186,3 +186,54 @@ def test_long_poll_rechecks_device(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(app_mod.asyncio, "sleep", revoke_then_sleep)
     r = c.get("/api/device/alerts?wait=2", headers={"Authorization": f"Bearer {tok}"})
     assert r.status_code == 401
+
+
+# --- 세 번째 Codex 검수 ------------------------------------------------------------
+def test_impossible_date_is_a_format_error_not_today(env):  # noqa: F811
+    col, db, fake = env
+    fake.data["getMdcinRtrvlSleStpgelList05"].append(
+        {"item": {"PRDUCT": "이상한날", "ENTRPS": "회사", "RTRVL_RESN": "-", "ENFRC_YN": "Y",
+                  "RECALL_COMMAND_DATE": "2026-02-30", "ITEM_SEQ": "9"}})
+    _, status = asyncio.run(col.poll())
+    assert not db.one("SELECT 1 FROM disclosures WHERE report_nm LIKE '%이상한날%'")
+    assert "형식 오류 1건" in status["mfds:recall"]
+
+
+def test_register_then_revoked_before_auto_login(tmp_path: Path, monkeypatch):
+    settings = Settings(db_path=tmp_path / "t.db", data_dir=tmp_path, rules_path=BASE_DIR / "config/rules.toml")
+    db = Database(settings.db_path)
+    code = auth.create_invite(db, None)
+    real = auth.redeem_invite
+
+    def redeem_then_reset(*a, **kw):
+        uid = real(*a, **kw)
+        auth.revoke_all(db, uid, pw_hash=auth.hash_password("admin-reset-123"))  # 그 사이 관리자가 재설정
+        return uid
+
+    monkeypatch.setattr(auth, "redeem_invite", redeem_then_reset)
+    c = TestClient(create_app(settings, db, start_poller=False))
+    r = c.post("/api/register", json={"code": code, "username": "new", "display_name": "새 기자",
+                                      "password": "my-password-123"})
+    assert r.status_code == 409  # 500 이 아니라 안내, 세션은 없음
+    assert not db.one("SELECT 1 FROM sessions")
+
+
+def test_limiter_never_exceeds_max_keys(monkeypatch):
+    monkeypatch.setattr(auth.LoginLimiter, "MAX_KEYS", 4)
+    lim = auth.LoginLimiter()
+    for i in range(10):
+        with lim.attempt(f"user{i}", f"10.0.0.{i}") as a:
+            a.failed()
+        assert len(lim._fails) <= 4
+
+
+def test_notice_full_pages_without_total_is_partial():
+    from newsbot.govdata import _notice
+
+    def handler(request):
+        items = "".join(f"<item><cntntSeqNo>{i}</cntntSeqNo><cntntSj>보건복지부공고 {i}</cntntSj></item>" for i in range(100))
+        return httpx.Response(200, text=f"<response><resultCode>0</resultCode><items>{items}</items></response>")
+
+    c = GovClient("k", "", http=httpx.AsyncClient(transport=httpx.MockTransport(handler)), delay=0)
+    asyncio.run(_notice(c))
+    assert c.notes and "1,000건까지만" in c.notes[0]

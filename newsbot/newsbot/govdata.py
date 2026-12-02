@@ -205,8 +205,10 @@ class Feed:
 
 def _row(feed: str, ref: str, corp: str, title: str, date: str, level: str, rm: str, link: str,
          watched: bool, corp_code: str = "") -> dict:
+    if not date:  # 날짜가 없거나 달력에 없는 날짜: 오늘 소식으로 넣으면 옛 항목이 새 알림이 된다 → 형식 오류로 센다
+        raise ValueError(f"{feed}: 날짜를 읽지 못함 ({_clip(title, 40)})")
     return {"ref": f"{feed}:{ref}", "corp_code": corp_code or "", "corp_name": _clip(corp, 60) or "-",
-            "report_nm": _clip(title, 200), "rcept_dt": date or now().strftime("%Y%m%d"), "level": level,
+            "report_nm": _clip(title, 200), "rcept_dt": date, "level": level,
             "rm": rm.strip()[:2000] or None, "link": link, "watched": int(watched)}
 
 
@@ -402,6 +404,8 @@ async def _notice(c: GovClient):
             break
     if total and len(rows) < total:
         c.notes.append(f"관보 {len(rows):,}/{total:,}건만 읽음")
+    elif not total and rows and len(rows) >= 1000:  # 전체 건수를 모르는데 10쪽이 다 찼으면 더 있을 수 있다
+        c.notes.append(f"관보 {len(rows):,}건까지만 읽음")
     return [r for r in rows if r.get("cntntSj", "").startswith(HEALTH_AGENCIES)
             or any(w in r.get("cntntSj", "") for w in HEALTH_LAWS)]
 
