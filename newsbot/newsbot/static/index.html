@@ -39,9 +39,13 @@
 
   <!-- 앱 -->
   <div id="app" class="shell" hidden>
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
     <aside class="sidebar" aria-label="메뉴">
       <div class="side-top">
-        <div class="brand"><span class="brand-mark" aria-hidden="true">청</span><span>브리핑</span></div>
+        <div class="side-brand-row">
+          <div class="brand"><span class="brand-mark" aria-hidden="true">청</span><span>브리핑</span></div>
+          <button id="side-close" class="icon-btn side-close" type="button" aria-label="메뉴 닫기">✕</button>
+        </div>
         <button id="palette-btn" class="kbar" type="button" aria-label="검색과 명령 열기 (Ctrl+K)">
           <span>검색·명령</span><kbd>Ctrl K</kbd>
         </button>
@@ -82,13 +86,16 @@
           <div class="pane-title"><h1 id="list-title">미확인</h1><span id="list-count" class="muted"></span></div>
           <div class="pane-tools">
             <label class="search"><span class="sr-only">검색</span>
-              <input id="search" type="search" placeholder="기업·제목 검색" autocomplete="off"><kbd>/</kbd></label>
+              <input id="search" type="search" placeholder="기업·제목 검색" autocomplete="off">
+              <button id="search-clear" class="search-clear" type="button" aria-label="검색어 지우기" hidden>×</button>
+              <kbd>/</kbd></label>
             <button id="done-all" class="btn sm" type="button">전체 확인</button>
             <button id="push-btn" class="btn primary sm" type="button" hidden>알림 설정</button>
           </div>
         </header>
         <div id="mode-banner" class="banner" hidden></div>
         <section id="today" class="today" aria-label="오늘 요약" hidden></section>
+        <div id="list-filters" class="filter-bar" role="group" aria-label="목록 필터" hidden></div>
         <div id="feed" class="feed" role="listbox" aria-label="공시 목록" tabindex="0"></div>
         <button id="more-btn" class="btn ghost more" type="button" hidden>더 보기</button>
         <div id="empty" class="empty" hidden></div>
@@ -98,7 +105,13 @@
       <!-- AI 질문 -->
       <section id="view-ask" class="view ask-view" hidden>
         <header class="pane-head"><div class="pane-title"><h1>AI 질문</h1></div></header>
-        <p class="muted small lead">수집한 공시, 결산, DART 재무, 과거 기사를 근거로 답하고 출처를 표시합니다. 수치는 원문과 대조하세요.</p>
+        <div class="ask-head-row">
+          <p class="muted small lead">수집한 공시, 결산, DART 재무, 과거 기사를 근거로 답하고 출처를 표시합니다. 수치는 원문과 대조하세요.</p>
+          <details id="ask-examples-box" class="ask-examples" hidden>
+            <summary>질문 예시</summary>
+            <ul id="ask-examples-list" class="text-list"></ul>
+          </details>
+        </div>
         <div id="chat" class="chat" aria-live="polite"></div>
         <form id="ask-form" class="composer" autocomplete="off">
           <label class="sr-only" for="ask-input">질문</label>
@@ -112,7 +125,10 @@
         <header class="pane-head"><div class="pane-title"><h1>기사 초안</h1></div></header>
         <div class="draft-grid">
           <div class="card stack">
-            <h2 class="h3">원자료</h2>
+            <div class="row between">
+              <h2 class="h3">원자료</h2>
+              <button id="draft-source-clear" class="text-btn small" type="button" hidden>직접 입력으로 전환</button>
+            </div>
             <p id="draft-source" class="muted small"></p>
             <form id="draft-form" class="stack">
               <input name="title" placeholder="제목 (선택)" maxlength="200" aria-label="원자료 제목">
@@ -128,7 +144,10 @@
           </div>
           <div id="draft-result" class="card stack" hidden>
             <div class="row between"><h2 class="h3">초안 <span class="draft-note">AI 작성, 검수 필요</span></h2>
-              <button id="draft-copy" class="btn sm" type="button">복사</button></div>
+              <div class="row">
+                <span id="draft-chars" class="muted small mono"></span>
+                <button id="draft-copy" class="btn sm" type="button">복사</button>
+              </div></div>
             <div id="draft-checks"></div>
             <textarea id="draft-text" rows="22" aria-label="초안"></textarea>
             <div id="draft-examples" class="muted small"></div>

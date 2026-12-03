@@ -115,6 +115,10 @@ class LimitIn(BaseModel):
     krw: int = Field(ge=0, le=10_000_000)
 
 
+class DoneUndoIn(BaseModel):
+    ids: list[str] = Field(default_factory=list, max_length=500)
+
+
 # --- 백그라운드 작업 ---------------------------------------------------------
 class Poller:
     """DART 수집 루프."""
@@ -522,7 +526,7 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     @app.get("/api/feed")
     def feed(split: str = "", level: str = "", q: str = "", watched: int = 0, mine: int = 0, include_gray: int = 0,
-             source: str = "", before: str = "", limit: int = 50, user: dict = Depends(current_user)):
+             unseen: int = 0, source: str = "", before: str = "", limit: int = 50, user: dict = Depends(current_user)):
         where, params = ["1=1"], []
         if split in SPLITS:
             w, p = _split_where(split, user["id"])
@@ -533,6 +537,8 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
             params.append(level)
         elif not include_gray and split not in ("all", "mine"):
             where.append("d.level!='gray'")
+        if unseen:
+            where.append("t.done_at IS NULL")
         if source in ("dart", "alio", "mfds", "assembly", "gov"):
             where.append("d.source=?")
             params.append(source)
@@ -609,6 +615,17 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
                           (user["id"], r["rcept_no"], now_iso()))
         return {"done": len(rows), "ids": [r["rcept_no"] for r in rows]}
 
+    @app.post("/api/done-all/undo")
+    def undo_done_all(body: DoneUndoIn, user: dict = Depends(current_user)):
+        ids = [i for i in body.ids if isinstance(i, str) and i][:500]
+        if not ids:
+            return {"undone": 0}
+        with db.tx() as c:
+            placeholders = ",".join("?" * len(ids))
+            cur = c.execute(f"DELETE FROM triage WHERE user_id=? AND rcept_no IN ({placeholders})",
+                            (user["id"], *ids))
+        return {"undone": cur.rowcount}
+
     @app.get("/api/summary")
     def summary(user: dict = Depends(current_user)):
         since = now().replace(hour=0, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
@@ -633,8 +650,9 @@ def create_app(settings: Settings, db: Database | None = None, start_poller: boo
 
     @app.get("/api/disclosures/{rcept_no:path}")
     def disclosure(rcept_no: str, user: dict = Depends(current_user)):
-        rows = _decorate(db.query(FEED_SELECT.replace("c.written_at", "c.written_at, c.claimed_at")
-                                  + " WHERE d.rcept_no=?", (rcept_no,)))
+        sql = (_feed_sql(user["id"]).replace("c.written_at", "c.written_at, c.claimed_at")
+               + " WHERE d.rcept_no=?")
+        rows = _decorate(db.query(sql, (rcept_no,)))
         if not rows:
             raise HTTPException(404, "없는 공시입니다.")
         return rows[0]

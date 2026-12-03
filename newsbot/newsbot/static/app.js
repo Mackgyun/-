@@ -33,8 +33,9 @@ const src = (d) => SOURCE[d.source] || SOURCE.dart;
 const isDart = (d) => !d.source || d.source === "dart";
 
 const state = {
-  me: null, view: "list", split: "inbox", q: "", items: [], selected: -1, detail: null,
-  counts: {}, lastVisit: null, draftSource: null, undo: null, loading: false,
+  me: null, view: "list", split: "inbox", q: "", filterLevel: "", filterUnseen: false,
+  items: [], hasMore: false, selected: -1, detail: null,
+  counts: {}, summary: null, lastVisit: null, draftSource: null, undo: null, loading: false,
 };
 
 // ---------- 공통 ----------
@@ -127,37 +128,50 @@ function showAuth(joinCode) {
 }
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const btn = e.target.querySelector("button[type=submit]");
   const f = new FormData(e.target);
+  btn.disabled = true;
   try {
     await api("/api/login", { method: "POST", body: { username: f.get("username"), password: f.get("password") } });
     $("#auth-error").textContent = "";
     await boot();
   } catch (err) { $("#auth-error").textContent = err.message; }
+  finally { btn.disabled = false; }
 });
 $("#join-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const btn = e.target.querySelector("button[type=submit]");
   const f = new FormData(e.target);
+  btn.disabled = true;
   try {
     await api("/api/register", { method: "POST", body: { code: e.target.dataset.code, username: f.get("username"), display_name: f.get("display_name"), password: f.get("password") } });
     location.hash = "#settings";
     await boot();
     toast("계정을 만들었습니다. 알림과 출입처를 설정하세요.");
   } catch (err) { $("#auth-error").textContent = err.message; }
+  finally { btn.disabled = false; }
 });
 $("#logout-btn").addEventListener("click", async () => {
-  await api("/api/logout", { method: "POST" });
+  try { await api("/api/logout", { method: "POST" }); } catch {}
+  setSidebar(false);
   location.hash = "";
   showAuth();
 });
 
 // ---------- 화면 전환 ----------
 const VIEWS = ["list", "ask", "draft", "finance", "company", "mail", "settings", "admin"];
+const TAB_DIRECT = new Set(["s/inbox", "s/red", "ask", "s/mine"]);
+function setSidebar(open) {
+  $(".sidebar").classList.toggle("open", !!open);
+  $("#sidebar-backdrop").hidden = !open;
+}
 function setView(view, navKey) {
   if (view === "admin" && state.me?.role !== "admin") view = "list";
   state.view = view;
   VIEWS.forEach((v) => ($(`#view-${v}`).hidden = v !== view));
   $$("[data-nav]").forEach((a) => a.setAttribute("aria-current", a.dataset.nav === navKey ? "page" : "false"));
-  $(".sidebar").classList.remove("open");
+  $("#more-tab").setAttribute("aria-current", TAB_DIRECT.has(navKey) ? "false" : "page");
+  setSidebar(false);
   if (view !== "list") closeDetail(true);
   if (view === "ask") renderChats();
   if (view === "draft") renderDrafts();
@@ -167,6 +181,12 @@ function setView(view, navKey) {
   if (view === "settings") renderSettings();
   if (view === "admin") renderAdmin();
   window.scrollTo(0, 0);
+}
+
+function syncSearchClear() {
+  const hasVal = !!$("#search").value;
+  $("#search-clear").hidden = !hasVal;
+  $(".search kbd").hidden = hasVal;
 }
 
 function route() {
@@ -186,15 +206,21 @@ function route() {
   if (h === "company" || h.startsWith("company/")) return setView("company", "company");
   if (h.startsWith("s/") && SPLITS[h.slice(2)]) {
     closeDetail(true);  // 뒤로 가기·목록 이동이면 상세(휴대폰에서는 전체 화면)를 닫는다
-    const changed = state.split !== h.slice(2) || state.view !== "list";
-    // 다른 목록으로 옮기면 검색어를 비운다 (남아 있으면 새 목록이 비어 보인다). 명령 팔레트의 '공시 검색'만 예외
-    if (state.split !== h.slice(2) && !state.keepQuery) {
-      clearTimeout(state.searchTimer);  // 입력하고 0.25초 안에 옮겨도 옛 검색이 새 목록에 걸리지 않게
-      state.q = "";
-      $("#search").value = "";
+    const nextSplit = h.slice(2);
+    const changed = state.split !== nextSplit || state.view !== "list";
+    // 다른 목록으로 옮기면 검색어와 필터를 비운다 (남아 있으면 새 목록이 비어 보인다). 명령 팔레트의 '공시 검색'만 예외
+    if (state.split !== nextSplit) {
+      state.filterLevel = "";
+      state.filterUnseen = false;
+      if (!state.keepQuery) {
+        clearTimeout(state.searchTimer);  // 입력하고 0.25초 안에 옮겨도 옛 검색이 새 목록에 걸리지 않게
+        state.q = "";
+        $("#search").value = "";
+      }
+      syncSearchClear();
     }
     state.keepQuery = false;
-    state.split = h.slice(2);
+    state.split = nextSplit;
     setView("list", h);
     if (changed || !state.items.length) loadList(true);
     return;
@@ -205,6 +231,20 @@ function route() {
 window.addEventListener("hashchange", route);
 
 // ---------- 개수·오늘 요약 ----------
+function applyStatus(s) {
+  if (!s) return;
+  state.summary = s;
+  const banner = $("#mode-banner");
+  banner.hidden = s.alert_mode !== "log";
+  banner.textContent = "기록 모드입니다. 공시는 수집하지만 알림은 발송하지 않습니다.";
+  const st = $("#status-dot");
+  const ok = s.dart_status === "정상";
+  st.classList.toggle("ok", ok);
+  st.classList.toggle("bad", !ok && s.dart_status !== "대기 중");
+  $(".status-text", st).textContent = ok ? `DART 정상 · ${fmtTime(s.last_poll_at)} 수집` : s.dart_status;
+  st.title = `DART: ${s.dart_status} / 알리오: ${s.alio_status} / 식약처·국회: ${s.gov_status || "-"}`;
+}
+
 async function loadCounts() {
   const c = (state.counts = await api("/api/counts"));
   $$("[data-count]").forEach((n) => (n.textContent = c[n.dataset.count] ? c[n.dataset.count] : ""));
@@ -215,8 +255,9 @@ async function loadCounts() {
 
 async function renderToday() {
   const box = $("#today");
-  if (state.split !== "inbox" || state.q) { box.hidden = true; return; }
   const s = await api("/api/summary");
+  applyStatus(s);
+  if (state.split !== "inbox" || state.q) { box.hidden = true; return; }
   const c = state.counts.inbox !== undefined ? state.counts : await api("/api/counts");
   // 한 문장 요약 + 숫자 한 줄 (카드·알약 배지 없이)
   const story = el("p", { class: "story" });
@@ -243,21 +284,37 @@ async function renderToday() {
       el("p", { text: s.briefing.content })) : null,
   ].filter(Boolean));
   box.hidden = false;
-  const banner = $("#mode-banner");
-  banner.hidden = s.alert_mode !== "log";
-  banner.textContent = "기록 모드입니다. 공시는 수집하지만 알림은 발송하지 않습니다.";
-  const st = $("#status-dot");
-  const ok = s.dart_status === "정상";
-  st.classList.toggle("ok", ok);
-  st.classList.toggle("bad", !ok && s.dart_status !== "대기 중");
-  $(".status-text", st).textContent = ok ? `DART 정상 · ${fmtTime(s.last_poll_at)} 수집` : s.dart_status;
-  st.title = `DART: ${s.dart_status} / 알리오: ${s.alio_status} / 식약처·국회: ${s.gov_status || "-"}`;
 }
 
 // ---------- 목록 ----------
+const FILTERABLE_SPLITS = new Set(["alio", "mfds", "assembly", "gov", "all", "beat"]);
+const UNSEEN_FILTER_SPLITS = new Set(["alio", "mfds", "assembly", "gov", "all"]);
+function renderFilters() {
+  const bar = $("#list-filters");
+  if (!FILTERABLE_SPLITS.has(state.split)) { bar.hidden = true; return; }
+  const hasUnseen = UNSEEN_FILTER_SPLITS.has(state.split);
+  const btn = (label, pressed, fn) => el("button", {
+    class: "filter-btn", type: "button", "aria-pressed": pressed ? "true" : "false", text: label, onclick: fn,
+  });
+  bar.replaceChildren(...[
+    btn("전체", !state.filterLevel && !state.filterUnseen, () => {
+      state.filterLevel = ""; state.filterUnseen = false; loadList(true);
+    }),
+    btn("중요만", state.filterLevel === "red", () => {
+      state.filterLevel = state.filterLevel === "red" ? "" : "red"; loadList(true);
+    }),
+    hasUnseen ? btn("미확인만", state.filterUnseen, () => {
+      state.filterUnseen = !state.filterUnseen; loadList(true);
+    }) : null,
+  ].filter(Boolean));
+  bar.hidden = false;
+}
+
 function listQuery(before = "") {
   const p = new URLSearchParams({ split: state.split });
   if (state.q) p.set("q", state.q);
+  if (state.filterLevel) p.set("level", state.filterLevel);
+  if (state.filterUnseen) p.set("unseen", "1");
   if (before) p.set("before", before);
   return `/api/feed?${p}`;
 }
@@ -267,11 +324,13 @@ async function loadList(reset) {
   const req = (state.listReq = (state.listReq || 0) + 1);  // 목록을 빨리 바꾸면 늦게 온 옛 응답은 버린다
   if (reset) {
     state.loading = true;
+    state.hasMore = false;
     $("#more-btn").hidden = true;  // 옛 목록 기준으로 이어 붙이지 않게
     feed.replaceChildren(...Array.from({ length: 8 }, () => el("div", { class: "skeleton", "aria-hidden": "true" })));
     $("#empty").hidden = true;
     $("#list-title").textContent = SPLITS[state.split].title;
     $("#done-all").hidden = !["inbox", "red", "beat"].includes(state.split);
+    renderFilters();
   }
   const lastItem = reset ? null : state.items.at(-1);
   const before = lastItem ? `${lastItem.first_seen_at}|${lastItem.rcept_no}` : "";
@@ -280,14 +339,16 @@ async function loadList(reset) {
     if (req !== state.listReq) return;
     state.listFailed = false;
     state.items = reset ? items : [...state.items, ...items];
+    state.hasMore = items.length >= 50;
     if (reset) state.selected = -1;
-    $("#more-btn").hidden = items.length < 50;
+    $("#more-btn").hidden = !state.hasMore;
   } catch (err) {
     if (req !== state.listReq) return;
     if (reset) {
       state.listFailed = true;
       // 보이지 않는 옛 줄에 단축키가 먹지 않게, 더 보기도 옛 목록 기준으로 이어지지 않게 비운다
       state.items = [];
+      state.hasMore = false;
       state.selected = -1;
       $("#more-btn").hidden = true;
       feed.replaceChildren();
@@ -295,6 +356,7 @@ async function loadList(reset) {
       empty.replaceChildren(el("strong", { text: "목록을 불러오지 못했습니다" }), el("span", { text: err.message || "연결을 확인하세요." }),
         el("p", { class: "next" }, el("button", { class: "text-btn", type: "button", text: "다시 시도", onclick: () => loadList(true) })));
       empty.hidden = false;
+      renderListCount();
     } else toast(err.message);
     return;
   } finally { if (req === state.listReq) state.loading = false; }
@@ -304,8 +366,16 @@ async function loadList(reset) {
 }
 
 function renderListCount() {
-  const n = state.counts[state.split];
-  $("#list-count").textContent = n ? `${n}건` : state.items.length ? `${state.items.length}건` : "";
+  const filtered = Boolean(state.q || state.filterLevel || state.filterUnseen);
+  if (filtered || state.split === "all") {
+    const len = state.items.length;
+    const prefix = state.q ? "검색 " : "";
+    $("#list-count").textContent = len ? `${prefix}${len}건${state.hasMore ? "+" : ""}` : (state.q ? "검색 0건" : "");
+  } else {
+    const n = state.counts[state.split];
+    $("#list-count").textContent = n ? `${n}건` : state.items.length ? `${state.items.length}건` : "";
+  }
+  $("#done-all").disabled = !state.items.length;
 }
 
 function bucketOf(it) {
@@ -337,14 +407,33 @@ function rowFor(it, idx, fresh) {
       it.is_correction ? el("span", { class: "tag-s fix", text: "정정" }) : null,
       SOURCE[it.source]?.tag && state.split !== it.source ? el("span", { class: `tag-s ${it.source}`, text: SOURCE[it.source].tag }) : null,
       it.done_at ? el("span", { class: "seen", text: "확인함" }) : null,
-      it.claimed_name ? el("span", { class: "claimed-by", title: `담당: ${it.claimed_name}` },
-        el("span", { class: "avatar", text: initials(it.claimed_name) }), it.written_at ? "기사화" : "") : null,
+      it.claimed_name ? el("span", { class: "claimed-by", title: `담당: ${it.claimed_name}${it.written_at ? " (기사화)" : ""}` },
+        el("span", { class: "avatar", text: initials(it.claimed_name) }),
+        el("span", { class: "cname", text: it.written_at ? `${it.claimed_name} · 기사화` : it.claimed_name })) : null,
       el("span", { class: "acts" },
         act("원문", "원문 보기 (O)", () => window.open(it.url, "_blank", "noopener")),
         act(mine ? "해제" : "담당", mine ? "담당 해제 (C)" : "담당 지정 (C)", (mouse) => toggleClaim(it, mouse)),
-        it.done_at ? null : act("확인", "확인 처리 (E)", (mouse) => markDone(it, mouse))),
+        it.done_at
+          ? act("미확인", "확인 취소 (E)", (mouse) => undoDone(it, mouse))
+          : act("확인", "확인 처리 (E)", (mouse) => markDone(it, mouse))),
       el("time", { class: "time", datetime: it.first_seen_at, text: fmtTime(it.first_seen_at) })),
   );
+}
+
+function searchInAll(q) {
+  $("#search").value = q;
+  state.q = q;
+  syncSearchClear();
+  if (location.hash === "#s/all") loadList(true);
+  else { state.keepQuery = true; location.hash = "#s/all"; }
+}
+
+function clearSearch() {
+  clearTimeout(state.searchTimer);
+  state.q = "";
+  $("#search").value = "";
+  syncSearchClear();
+  loadList(true);
 }
 
 function renderList(freshIds = new Set()) {
@@ -361,12 +450,31 @@ function renderList(freshIds = new Set()) {
   const empty = $("#empty");
   empty.hidden = state.items.length > 0;
   if (!state.items.length) {
-    const [t, s] = state.q ? [`'${state.q}' 검색 결과가 없습니다`, "다른 기업명이나 단어로 검색하세요. 검색은 지금 목록 안에서만 합니다."]
-      : SPLITS[state.split].empty;
-    const next = state.q ? [] : (SPLITS[state.split].next || []);
-    empty.replaceChildren(el("strong", { text: t }), el("span", { text: s }),
-      ...(next.length ? [el("p", { class: "next" }, ...next.flatMap(([label, href], i) =>
-        [i ? el("span", { class: "sep", "aria-hidden": "true", text: "·" }) : null, el("a", { href, text: label })]).filter(Boolean))] : []));
+    const hasFilter = Boolean(state.filterLevel || state.filterUnseen);
+    if (state.q) {
+      const actions = [];
+      if (state.split !== "all") actions.push(el("button", { class: "text-btn", type: "button", text: `전체 목록에서 '${state.q}' 검색`, onclick: () => searchInAll(state.q) }));
+      actions.push(el("button", { class: "text-btn", type: "button", text: "검색 지우기", onclick: clearSearch }));
+      empty.replaceChildren(
+        el("strong", { text: `'${state.q}' 검색 결과가 없습니다` }),
+        el("span", { text: state.split !== "all" ? `현재 '${SPLITS[state.split].title}' 목록 안에서만 검색했습니다.` : "다른 기업명이나 단어로 검색하세요." }),
+        el("p", { class: "next" }, ...actions.flatMap((a, i) => (i ? [el("span", { class: "sep", "aria-hidden": "true", text: "·" }), a] : [a]))),
+      );
+    } else if (hasFilter) {
+      empty.replaceChildren(
+        el("strong", { text: "선택한 필터 조건에 맞는 공시가 없습니다" }),
+        el("span", { text: "필터를 해제하면 이 목록의 공시를 모두 볼 수 있습니다." }),
+        el("p", { class: "next" }, el("button", { class: "text-btn", type: "button", text: "필터 해제", onclick: () => { state.filterLevel = ""; state.filterUnseen = false; loadList(true); } })),
+      );
+    } else {
+      const [rawT, s] = SPLITS[state.split].empty;
+      // 미확인 화면은 상단 요약에서 이미 '최근 3일 동안 확인할 공시가 없습니다.'를 보여 주므로 중복 문구를 피한다
+      const t = state.split === "inbox" && !$("#today").hidden ? "새 공시가 들어오면 여기에 표시됩니다" : rawT;
+      const next = SPLITS[state.split].next || [];
+      empty.replaceChildren(el("strong", { text: t }), el("span", { text: s }),
+        ...(next.length ? [el("p", { class: "next" }, ...next.flatMap(([label, href], i) =>
+          [i ? el("span", { class: "sep", "aria-hidden": "true", text: "·" }) : null, el("a", { href, text: label })]).filter(Boolean))] : []));
+    }
   }
   renderListCount();
 }
@@ -383,45 +491,86 @@ function select(idx, open) {
 
 $("#more-btn").addEventListener("click", () => loadList(false));
 $("#search").addEventListener("input", (e) => {
+  syncSearchClear();
   clearTimeout(state.searchTimer);
   state.searchTimer = setTimeout(() => { state.q = e.target.value.trim(); loadList(true); }, 250);
 });
+$("#search-clear").addEventListener("click", clearSearch);
 $("#done-all").addEventListener("click", async () => {
   if (!state.items.length) return;
-  const r = await api(`/api/done-all?split=${state.split}`, { method: "POST" });
-  const ids = r.ids;
-  state.items = [];
-  renderList();
-  loadCounts().catch(() => {});
-  toast(`${r.done}건을 확인 처리했습니다.`, async () => {
-    await Promise.all(ids.map((id) => api(`/api/done/${encodeURIComponent(id)}`, { method: "DELETE" })));
-    await loadList(true);
-    if (state.items.length) select(0, false);
-  });
+  const total = state.counts[state.split] || state.items.length;
+  const splitName = SPLITS[state.split].title;
+  if (state.split !== "inbox" || total > 20) {
+    const cap = Math.min(total, 500);
+    if (!confirm(`'${splitName}' 목록의 공시 ${cap}건을 모두 확인 처리합니다. 계속하시겠습니까?`)) return;
+  }
+  const btn = $("#done-all");
+  btn.disabled = true;
+  try {
+    const r = await api(`/api/done-all?split=${state.split}`, { method: "POST" });
+    const ids = r.ids;
+    state.items = [];
+    state.hasMore = false;
+    $("#more-btn").hidden = true;
+    renderList();
+    loadCounts().catch(() => {});
+    toast(`${r.done}건을 확인 처리했습니다.`, async () => {
+      await api("/api/done-all/undo", { method: "POST", body: { ids } });
+      await loadList(true);
+      if (state.items.length) select(0, false);
+    });
+  } catch (err) { toast(err.message); btn.disabled = !state.items.length; }
 });
 
 // ---------- 동작: 확인·맡기 (즉시 반영 + 되돌리기) ----------
 const currentItem = () => state.detail || state.items[state.selected];
+const PERSISTENT_SPLITS = new Set(["all", "mine", "alio", "mfds", "assembly", "gov"]);
+
+async function toggleDone(it, mouse = false) {
+  if (!it) return;
+  if (it.done_at) return undoDone(it, mouse);
+  return markDone(it, mouse);
+}
 
 async function markDone(it, mouse = false) {
   if (!it || it.done_at) return;
   const idx = state.items.findIndex((x) => x.rcept_no === it.rcept_no);
-  $(`.item[data-id="${CSS.escape(it.rcept_no)}"]`)?.classList.add("leaving");
-  const removeFromList = !["all", "mine", "alio", "mfds", "assembly", "gov"].includes(state.split);
+  const removeFromList = !PERSISTENT_SPLITS.has(state.split) || state.filterUnseen;
+  if (removeFromList) $(`.item[data-id="${CSS.escape(it.rcept_no)}"]`)?.classList.add("leaving");
+  const nowIso = new Date().toISOString();
   setTimeout(() => {
     if (removeFromList && idx >= 0) {
       state.items.splice(idx, 1);
       state.selected = Math.min(idx, state.items.length - 1);
-    } else if (idx >= 0) state.items[idx].done_at = new Date().toISOString();
+    } else if (idx >= 0) state.items[idx].done_at = nowIso;
     renderList();
     if (state.selected >= 0) select(state.selected, false);
-  }, 150);
-  if (state.detail?.rcept_no === it.rcept_no) closeDetail();
+  }, removeFromList ? 150 : 0);
+  if (state.detail?.rcept_no === it.rcept_no) {
+    if (removeFromList) closeDetail();
+    else { state.detail.done_at = nowIso; openDetail(it.rcept_no, true); }
+  }
   try {
     await api(`/api/done/${encodeURIComponent(it.rcept_no)}`, { method: "POST" });
     loadCounts().catch(() => {});
     toast(`확인 처리했습니다.${keyHint("E", mouse)}`, async () => { await api(`/api/done/${encodeURIComponent(it.rcept_no)}`, { method: "DELETE" }); await refreshAfterChange(it.rcept_no); });
   } catch (e) { toast(e.message); loadList(true); }
+}
+
+async function undoDone(it, mouse = false) {
+  if (!it || !it.done_at) return;
+  const idx = state.items.findIndex((x) => x.rcept_no === it.rcept_no);
+  try {
+    await api(`/api/done/${encodeURIComponent(it.rcept_no)}`, { method: "DELETE" });
+    if (idx >= 0) state.items[idx].done_at = null;
+    if (state.detail?.rcept_no === it.rcept_no) { state.detail.done_at = null; openDetail(it.rcept_no, true); }
+    renderList();
+    loadCounts().catch(() => {});
+    toast(`확인을 취소했습니다.${keyHint("E", mouse)}`, async () => {
+      await api(`/api/done/${encodeURIComponent(it.rcept_no)}`, { method: "POST" });
+      await refreshAfterChange(it.rcept_no);
+    });
+  } catch (e) { toast(e.message); }
 }
 
 async function toggleClaim(it, mouse = false) {
@@ -444,6 +593,11 @@ async function refreshAfterChange(id) {
 }
 
 // ---------- 상세 ----------
+async function copyText(text, okMsg = "복사했습니다.") {
+  try { await navigator.clipboard.writeText(text); toast(okMsg); }
+  catch { toast("클립보드에 복사하지 못했습니다."); }
+}
+
 async function openDetail(id, quiet) {
   let d;
   try { d = await api(`/api/disclosures/${encodeURIComponent(id)}`); }
@@ -454,20 +608,54 @@ async function openDetail(id, quiet) {
   const lv = LV[d.level] || LV.yellow;
   const mine = d.claimed_by === state.me.id;
   const other = d.claimed_by && !mine;
+  const done = Boolean(d.done_at);
   const bar = (label, title, fn, opts = {}) => {
-    const [text, key] = label.split(" ");
+    const parts = label.split(" ");
+    const key = parts.length > 1 ? parts.pop() : "";
+    const text = parts.join(" ");
     return el("button", { class: "icon-btn", type: "button", title, "aria-label": title, disabled: opts.disabled, onclick: fn },
       text, key ? el("span", { class: "k", "aria-hidden": "true", text: ` ${key}` }) : null);
   };
   const ask = (q) => { location.hash = "#ask"; setTimeout(() => sendQuestion(q), 50); };
   const meta = [src(d).name, d.is_correction ? "정정공시" : null,
-    d.watched && d.source !== "alio" ? "감시 기업" : null].filter(Boolean).join(" · ");
+    d.watched && d.source !== "alio" ? "감시 기업" : null, done ? "확인함" : null].filter(Boolean).join(" · ");
+  const historyHref = isDart(d)
+    ? `#company/c/${d.corp_code}/${encodeURIComponent(d.corp_name)}`
+    : (d.source === "mfds" && d.corp_name ? `#company/${encodeURIComponent(d.corp_name)}` : null);
+  const shareText = `[${lv.label}] ${d.corp_name} | ${d.report_nm} (${fmtDate(d.rcept_dt)})\n${d.url}`;
+  const writtenWrap = el("div", { class: "stack", id: "written-wrap" });
+  const renderWrittenControl = (editing = false) => {
+    if (!mine) { writtenWrap.replaceChildren(); return; }
+    if (!editing) {
+      writtenWrap.replaceChildren(el("div", { class: "d-actions" },
+        el("button", { class: "btn sm", type: "button", text: d.written_at ? "기사 URL 수정" : "기사화 기록", onclick: () => renderWrittenControl(true) })));
+      return;
+    }
+    const urlInput = el("input", { type: "url", name: "url", value: d.written_url || "", placeholder: "https://www.docdocdoc.co.kr/... (비워도 기록 가능)", "aria-label": "기사 URL" });
+    const form = el("form", { class: "written-form", onsubmit: async (e) => {
+      e.preventDefault();
+      const saveBtn = form.querySelector("button[type=submit]");
+      saveBtn.disabled = true;
+      try {
+        await api(`/api/claims/${encodeURIComponent(d.rcept_no)}/written`, { method: "POST", body: { url: urlInput.value.trim() } });
+        toast("기사화로 기록했습니다.");
+        await refreshAfterChange(d.rcept_no);
+      } catch (err) { toast(err.message); saveBtn.disabled = false; }
+    } },
+      el("label", {}, "기사 URL (선택)", urlInput),
+      el("div", { class: "row" },
+        el("button", { class: "btn primary sm", type: "submit", text: "저장" }),
+        el("button", { class: "btn ghost sm", type: "button", text: "취소", onclick: () => renderWrittenControl(false) })));
+    writtenWrap.replaceChildren(form);
+    urlInput.focus();
+  };
+  renderWrittenControl(false);
   const panel = $("#detail");
   panel.replaceChildren(
     el("div", { class: "d-bar" },
       bar("✕", "닫기 (Esc)", () => closeDetail()),
       el("span", { class: "sp" }),
-      bar("확인 E", "확인 처리 (E)", () => markDone(d, true)),
+      bar(done ? "미확인 E" : "확인 E", done ? "확인 취소 (E)" : "확인 처리 (E)", () => toggleDone(d, true)),
       bar(mine ? "해제 C" : "담당 C", other ? `담당: ${d.claimed_name}` : mine ? "담당 해제 (C)" : "담당 지정 (C)", () => toggleClaim(d, true), { disabled: other }),
       bar("원문 O", "원문 보기 (O)", () => window.open(d.url, "_blank", "noopener")),
       bar("초안 D", state.me.llm_ready ? "초안 작성 (D)" : "AI 인증키 등록 후 사용 가능", () => (location.hash = `#draft/d/${encodeURIComponent(d.rcept_no)}`), { disabled: !state.me.llm_ready })),
@@ -475,20 +663,22 @@ async function openDetail(id, quiet) {
       el("div", { class: "d-head" },
         el("h2", { class: "d-title", text: d.report_nm }),
         el("p", { class: "d-corp" }, el("strong", { text: d.corp_name }), el("span", { class: `lv ${d.level}`, text: lv.label }), el("span", { class: "muted", text: meta }))),
-      el("p", { class: "row", style: "margin:0;gap:16px" },
+      el("div", { class: "row", style: "gap:16px" },
         el("a", { class: "source", href: d.url, target: "_blank", rel: "noopener noreferrer" }, src(d).origin),
-        isDart(d) ? el("a", { class: "source", href: `#company/c/${d.corp_code}/${encodeURIComponent(d.corp_name)}` }, "이 회사 히스토리") : null),
+        historyHref ? el("a", { class: "source", href: historyHref }, "기업 히스토리") : null,
+        el("button", { class: "text-btn", type: "button", text: "보고용 복사", onclick: () => copyText(shareText, "공시 정보를 복사했습니다.") })),
+      d.rm ? el("section", {},
+        el("h3", { class: "section-label", text: isDart(d) ? "비고" : "주요 내용" }),
+        el("div", { class: "d-note", text: d.rm })) : null,
       el("dl", { class: "props" },
         el("dt", { text: isDart(d) || d.source === "alio" ? "접수일" : "날짜" }), el("dd", { text: fmtDate(d.rcept_dt) }),
         el("dt", { text: isDart(d) || d.source === "alio" ? "제출인" : "출처" }), el("dd", { text: d.flr_nm || "-" }),
         el("dt", { text: "분류 근거" }), el("dd", { text: d.keyword ? (isDart(d) ? `제목 키워드 ${d.keyword}` : `${src(d).name} · ${d.keyword}`) : "해당 키워드 없음" }),
-        d.rm ? el("dt", { text: isDart(d) ? "비고" : "내용" }) : null, d.rm ? el("dd", { class: "pre-line", text: d.rm }) : null,
         el("dt", { text: "접수번호" }), el("dd", { class: "mono", text: d.rcept_no }),
         el("dt", { text: "수집" }), el("dd", { text: fmtTime(d.first_seen_at) }),
         el("dt", { text: "담당" }), el("dd", { text: d.claimed_name ? `${d.claimed_name} (${fmtTime(d.claimed_at)})` : "미지정" }),
         el("dt", { text: "기사화" }), el("dd", {}, d.written_at ? (d.written_url ? el("a", { href: d.written_url, target: "_blank", rel: "noopener noreferrer", text: fmtTime(d.written_at) }) : fmtTime(d.written_at)) : "-")),
-      mine ? el("div", { class: "d-actions" }, el("button", { class: "btn sm", type: "button",
-        text: d.written_at ? "기사 URL 수정" : "기사화 기록", onclick: () => markWritten(d) })) : null,
+      mine ? writtenWrap : null,
       state.me.llm_ready ? el("section", {}, el("h3", { class: "section-label", text: "AI 질문" }),
         el("ul", { class: "text-list" },
           el("li", {}, el("button", { class: "text-btn", type: "button", text: "핵심 요약", onclick: () => ask(`${d.corp_name} ${d.report_nm}(접수번호 ${d.rcept_no}) 핵심 요약`) })),
@@ -499,16 +689,6 @@ async function openDetail(id, quiet) {
   panel.hidden = false;
   $("#app").classList.add("has-detail");
   if (!quiet) panel.querySelector(".d-bar button")?.focus({ preventScroll: true });
-}
-
-async function markWritten(d) {
-  const url = prompt("기사 URL을 입력하세요. 없으면 비워 둡니다.", d.written_url || "");
-  if (url === null) return;
-  try {
-    await api(`/api/claims/${encodeURIComponent(d.rcept_no)}/written`, { method: "POST", body: { url } });
-    toast("기사화로 기록했습니다.");
-    openDetail(d.rcept_no, true);
-  } catch (e) { toast(e.message); }
 }
 
 function closeDetail(silent) {
@@ -536,7 +716,7 @@ function commands(query) {
     { grp: "이동", label: "보도자료 메일", run: go("#mail") },
     { grp: "이동", label: "설정", run: go("#settings") },
     state.me?.role === "admin" ? { grp: "이동", label: "관리자", run: go("#admin") } : null,
-    it ? { grp: "선택한 공시", label: `확인 처리 · ${it.corp_name}`, key: "E", run: () => markDone(it) } : null,
+    it ? { grp: "선택한 공시", label: `${it.done_at ? "확인 취소" : "확인 처리"} · ${it.corp_name}`, key: "E", run: () => toggleDone(it) } : null,
     it ? { grp: "선택한 공시", label: `${it.claimed_by === state.me.id ? "담당 해제" : "담당 지정"} · ${it.corp_name}`, key: "C", run: () => toggleClaim(it) } : null,
     it ? { grp: "선택한 공시", label: "원문 보기", key: "O", run: () => window.open(it.url, "_blank", "noopener") } : null,
     it && isDart(it) ? { grp: "선택한 공시", label: `기업 히스토리 · ${it.corp_name}`, run: go(`#company/c/${it.corp_code}/${encodeURIComponent(it.corp_name)}`) } : null,
@@ -545,11 +725,11 @@ function commands(query) {
     { grp: "작업", label: "이 기기 알림 설정", run: () => enablePush().catch((e) => toast(e.message)) },
     { grp: "보기", label: "테마 전환 (시스템, 라이트, 다크)", run: cycleTheme },
     { grp: "보기", label: "목록 밀도 전환 (기본, 촘촘)", run: () => applyDensity(store.get("nb-density") === "compact" ? "comfy" : "compact") },
-    { grp: "도움말", label: "단축키 J/K 이동, Enter 열기, E 확인, C 담당, O 원문, D 초안, Z 실행 취소(5초 안), 1~9 목록 전환, Esc 닫기", run: () => {} },
+    { grp: "도움말", label: "단축키 J/K 이동, Enter 열기, E 확인/취소, C 담당, O 원문, D 초안, Z 실행 취소(5초 안), 1~9 목록 전환, / 검색, Esc 닫기", run: () => {} },
   ].filter(Boolean);
   const q = query.trim().toLowerCase();
   const hits = q ? list.filter((c) => c.label.toLowerCase().includes(q) || c.grp.includes(q)) : list;
-  if (q) hits.push({ grp: "검색", label: `공시 검색: ${query.trim()}`, run: () => { $("#search").value = query.trim(); state.q = query.trim(); if (location.hash === "#s/all") loadList(true); else { state.keepQuery = true; location.hash = "#s/all"; } } });
+  if (q) hits.push({ grp: "검색", label: `공시 검색: ${query.trim()}`, run: () => searchInAll(query.trim()) });
   // AI 질문은 비용이 드므로 맨 끝에 둔다 (Enter 한 번에 질문이 나가지 않게)
   if (q && state.me?.llm_ready) hits.push({ grp: "AI", label: `AI에게 질문: ${query.trim()}`, run: () => { location.hash = "#ask"; setTimeout(() => sendQuestion(query.trim()), 50); } });
   return hits;
@@ -573,10 +753,10 @@ function renderPaletteSel() {
   $(`#po-${paletteIdx}`)?.scrollIntoView({ block: "nearest" });
   $("#palette-input").setAttribute("aria-activedescendant", `po-${paletteIdx}`);
 }
-function openPalette() {
+function openPalette(prefill = "") {
   paletteReturn = document.activeElement;
   $("#palette").hidden = false;
-  $("#palette-input").value = "";
+  $("#palette-input").value = prefill;
   paletteIdx = 0;
   renderPalette();
   $("#palette-input").focus();
@@ -590,7 +770,7 @@ function runPalette(i) {
   closePalette();
   c?.run();
 }
-$("#palette-btn").addEventListener("click", openPalette);
+$("#palette-btn").addEventListener("click", () => openPalette());
 $("#palette-input").addEventListener("input", () => { paletteIdx = 0; renderPalette(); });
 $("#palette-input").addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown") { e.preventDefault(); paletteIdx = Math.min(paletteIdx + 1, paletteItems.length - 1); renderPaletteSel(); }
@@ -605,9 +785,15 @@ $("#palette").addEventListener("click", (e) => { if (e.target.id === "palette") 
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && state.me && !$("#app").hidden) { e.preventDefault(); $("#palette").hidden ? openPalette() : closePalette(); return; }
   if (!$("#palette").hidden || !state.me || $("#app").hidden) return;
-  if (e.key === "Escape") { if (isTyping()) document.activeElement.blur(); else closeDetail(); return; }
+  if (e.key === "Escape") {
+    if ($(".sidebar").classList.contains("open")) { setSidebar(false); return; }
+    if (isTyping()) document.activeElement.blur();
+    else closeDetail();
+    return;
+  }
   if (isTyping() || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
   if (e.key === ".") { e.preventDefault(); openPalette(); return; }
+  if (e.key === "?") { e.preventDefault(); openPalette("도움말"); return; }
   if (e.key.toLowerCase() === "z" && state.undo) { e.preventDefault(); runUndo(); return; }
   const n = Object.entries(SPLITS).find(([, v]) => v.key && v.key === e.key);
   if (n) { location.hash = `#s/${n[0]}`; return; }
@@ -618,7 +804,7 @@ document.addEventListener("keydown", (e) => {
     case "j": case "arrowdown": e.preventDefault(); select(Math.min(state.selected + 1, state.items.length - 1), false); break;
     case "k": case "arrowup": e.preventDefault(); select(Math.max(state.selected - 1, 0), false); break;
     case "enter": if (state.selected >= 0 && !state.detail) select(state.selected, true); break;
-    case "e": markDone(it); break;
+    case "e": toggleDone(it); break;
     case "c": toggleClaim(it); break;
     case "o": if (it) window.open(it.url, "_blank", "noopener"); break;
     case "d": if (it && state.me.llm_ready) location.hash = `#draft/d/${encodeURIComponent(it.rcept_no)}`; break;
@@ -631,6 +817,8 @@ const TOOL_NAMES = { search_disclosures: "공시 검색", get_disclosure: "공�
   drug_price: "약가", drug_usage: "의약품 사용량", drug_patent_reexam: "특허·재심사", emergency_import_drugs: "긴급도입 의약품",
   clinical_trial_detail: "임상시험", medical_device_info: "의료기기 허가", medical_device_trial: "의료기기 임상",
   infectious_disease_stats: "감염병 통계", emergency_room_status: "응급실 현황", hospital_evaluation: "병원평가" };
+const ASK_EXAMPLES = ["이번 주 기술이전 공시 목록", "유한양행 최근 3년 행보", "키트루다 상한금액과 사용금액",
+  "지금 서울 응급실 진료 제한 있는 곳", "올해 백일해 월별 발생 추이", "이번 달 식약처 회수 명령"];
 
 function linkify(text) {
   const frag = document.createDocumentFragment();
@@ -644,26 +832,51 @@ function linkify(text) {
   return frag;
 }
 function answerBubble(answer, trace = []) {
-  const b = el("div", { class: "bubble a" }, linkify(answer));
-  if (trace.length) b.append(el("div", { class: "tools" }, [...new Set(trace.map((t) => TOOL_NAMES[t.tool] || t.tool))].map((n) => el("span", { class: "tag-s", text: n }))));
+  // qa.py 가 답변 끝에 붙이는 '확인 필요:' 경고는 기자가 놓치지 않도록 분리해 강조한다
+  const marker = "\n\n확인 필요: ";
+  const cut = (answer || "").indexOf(marker);
+  const bodyText = cut >= 0 ? answer.slice(0, cut) : (answer || "");
+  const warnText = cut >= 0 ? answer.slice(cut + 2) : "";
+  const b = el("div", { class: "bubble a" }, el("div", {}, linkify(bodyText)));
+  if (warnText) b.append(el("div", { class: "bubble-warn", role: "note", text: warnText }));
+  const tools = trace.length
+    ? el("div", { class: "tools" }, [...new Set(trace.map((t) => TOOL_NAMES[t.tool] || t.tool))].map((n) => el("span", { class: "tag-s", text: n })))
+    : el("div", { class: "tools" });
+  b.append(el("div", { class: "bubble-foot" }, tools,
+    el("button", { class: "btn ghost xs", type: "button", text: "복사", onclick: () => copyText(answer || "", "답변을 복사했습니다.") })));
   return b;
+}
+function renderAskExamplesBar(show) {
+  const box = $("#ask-examples-box");
+  box.hidden = !show;
+  if (!show) return;
+  $("#ask-examples-list").replaceChildren(...ASK_EXAMPLES.map((q) =>
+    el("li", {}, el("button", { class: "text-btn", type: "button", text: q, onclick: () => { box.open = false; sendQuestion(q); } }))));
 }
 async function renderChats() {
   const box = $("#chat");
   if (!state.me.llm_ready) {
     box.replaceChildren(el("div", { class: "empty" }, el("strong", { text: "AI 인증키가 등록되지 않았습니다" }), el("span", { text: "관리자가 .env에 인증키를 등록하면 사용할 수 있습니다." })));
     $("#ask-form").hidden = true;
+    renderAskExamplesBar(false);
     return;
   }
   $("#ask-form").hidden = false;
-  const { items } = await api("/api/chats");
+  let items = [];
+  try { ({ items } = await api("/api/chats")); }
+  catch (err) {
+    box.replaceChildren(el("div", { class: "empty" }, el("strong", { text: "대화 기록을 불러오지 못했습니다" }), el("span", { text: err.message }),
+      el("p", { class: "next" }, el("button", { class: "text-btn", type: "button", text: "다시 시도", onclick: renderChats }))));
+    renderAskExamplesBar(false);
+    return;
+  }
   box.replaceChildren(...items.reverse().flatMap((c) => [el("div", { class: "bubble q", text: c.question }), answerBubble(c.answer, c.trace)]));
   if (!items.length) {
+    renderAskExamplesBar(false);
     box.append(el("div", { class: "examples" }, el("p", { class: "muted small", text: "질문 예" }),
-      el("ul", { class: "text-list" }, ["이번 주 기술이전 공시 목록", "유한양행 최근 3년 행보", "키트루다 상한금액과 사용금액", "지금 서울 응급실 진료 제한 있는 곳",
-        "올해 백일해 월별 발생 추이", "이번 달 식약처 회수 명령"].map((q) =>
+      el("ul", { class: "text-list" }, ASK_EXAMPLES.map((q) =>
         el("li", {}, el("button", { class: "text-btn", type: "button", text: q, onclick: () => sendQuestion(q) }))))));
-  }
+  } else renderAskExamplesBar(true);
   box.lastElementChild?.scrollIntoView({ block: "end" });
   $("#ask-input").focus({ preventScroll: true });
 }
@@ -672,17 +885,20 @@ async function sendQuestion(q) {
   if (!q) return;
   if (!state.me.llm_ready) { toast("AI 인증키 등록 후 사용할 수 있습니다."); return; }
   const input = $("#ask-input");
+  const submitBtn = $("#ask-form button[type=submit]");
   input.value = "";
   input.disabled = true;
+  submitBtn.disabled = true;
   $(".examples", $("#chat"))?.remove();
+  renderAskExamplesBar(true);
   const pending = el("div", { class: "bubble a muted", text: "자료 검색 중" });
   $("#chat").append(el("div", { class: "bubble q", text: q }), pending);
   pending.scrollIntoView({ block: "end" });
   try {
     const r = await api("/api/ask", { method: "POST", body: { question: q } });
     pending.replaceWith(answerBubble(r.answer, r.trace));
-  } catch (err) { pending.textContent = err.message; }
-  finally { input.disabled = false; input.focus({ preventScroll: true }); }
+  } catch (err) { pending.textContent = err.message; pending.classList.remove("muted"); pending.classList.add("error"); }
+  finally { input.disabled = false; submitBtn.disabled = false; input.focus({ preventScroll: true }); }
 }
 $("#ask-form").addEventListener("submit", (e) => { e.preventDefault(); sendQuestion($("#ask-input").value); });
 $("#ask-input").addEventListener("keydown", (e) => {
@@ -690,9 +906,31 @@ $("#ask-input").addEventListener("keydown", (e) => {
 });
 
 // ---------- 기사 초안 ----------
+function updateDraftChars() {
+  const val = $("#draft-text").value || "";
+  const withSpace = val.length;
+  const noSpace = val.replace(/\s+/g, "").length;
+  $("#draft-chars").textContent = withSpace ? `공백 포함 ${withSpace.toLocaleString("ko-KR")}자 · 제외 ${noSpace.toLocaleString("ko-KR")}자` : "";
+}
+function focusDraftNumber(numStr) {
+  const ta = $("#draft-text");
+  const idx = ta.value.indexOf(numStr);
+  if (idx < 0) { toast(`초안에서 '${numStr}'을 찾지 못했습니다.`); return; }
+  ta.focus();
+  ta.setSelectionRange(idx, idx + numStr.length);
+  const line = ta.value.slice(0, idx).split("\n").length;
+  ta.scrollTop = Math.max(0, (line - 4) * 22);
+}
+$("#draft-text").addEventListener("input", updateDraftChars);
+$("#draft-source-clear").addEventListener("click", () => {
+  state.draftSource = null;
+  if (location.hash !== "#draft") location.hash = "#draft";
+  else renderDrafts();
+});
 async function renderDrafts() {
   const src = state.draftSource;
   const title = $("#draft-form").elements.namedItem("title");
+  $("#draft-source-clear").hidden = !src;
   if (src?.kind === "disclosure") {
     let label = "공시";
     try { const d = await api(`/api/disclosures/${encodeURIComponent(src.ref)}`); label = `${d.corp_name} · ${d.report_nm}`; } catch {}
@@ -705,18 +943,25 @@ async function renderDrafts() {
     $("#draft-source").textContent = "보도자료나 취재 메모를 입력하세요. 공시 상세에서도 바로 작성할 수 있습니다.";
     title.hidden = false;
   }
-  const { items } = await api("/api/drafts");
-  $("#draft-list").replaceChildren(...(items.length ? items.map((d) => el("li", {},
-    el("button", { type: "button", onclick: () => showDraft(d.id) }, `${fmtTime(d.created_at)} · ${d.source_title || "제목 없음"}`)))
-    : [el("li", { class: "muted small", text: "작성한 초안이 없습니다." })]));
+  try {
+    const { items } = await api("/api/drafts");
+    $("#draft-list").replaceChildren(...(items.length ? items.map((d) => el("li", {},
+      el("button", { type: "button", onclick: () => showDraft(d.id) }, `${fmtTime(d.created_at)} · ${d.source_title || "제목 없음"}`)))
+      : [el("li", { class: "muted small", text: "작성한 초안이 없습니다." })]));
+  } catch (err) {
+    $("#draft-list").replaceChildren(el("li", { class: "error small", text: err.message }));
+  }
 }
 function renderDraftResult(d) {
   $("#draft-result").hidden = false;
   $("#draft-text").value = d.draft;
+  updateDraftChars();
   const miss = d.checks.filter((c) => !c.found);
   $("#draft-checks").replaceChildren(
-    el("p", { class: "check-head", text: miss.length ? `원자료에서 확인되지 않은 숫자 ${miss.length}개` : "모든 숫자가 원자료와 일치합니다." }),
-    el("ul", { class: "checks" }, d.checks.map((c) => el("li", { class: c.found ? "" : "miss", title: c.context, text: `${c.found ? "✓" : "✗"} ${c.number}` }))));
+    el("p", { class: `check-head${miss.length ? " warn" : ""}`, text: miss.length ? `원자료에서 확인되지 않은 숫자 ${miss.length}개 (누르면 본문에서 위치 표시)` : "모든 숫자가 원자료와 일치합니다." }),
+    el("ul", { class: "checks" }, d.checks.map((c) => el("li", {},
+      el("button", { class: `chk-btn${c.found ? "" : " miss"}`, type: "button", title: `${c.context} (누르면 본문에서 찾기)`,
+        text: `${c.found ? "✓" : "✗"} ${c.number}`, onclick: () => focusDraftNumber(c.number) })))));
   $("#draft-examples").textContent = d.examples?.length ? "참고 기사: " + d.examples.map((e) => e.title).join(" / ") : "";
   $("#draft-result").scrollIntoView({ block: "start", behavior: "smooth" });
 }
@@ -741,7 +986,13 @@ $("#draft-copy").addEventListener("click", async () => {
 
 // ---------- 공공기관 결산 ----------
 async function renderFinance() {
-  const a = await api("/api/alio");
+  let a;
+  try { a = await api("/api/alio"); }
+  catch (err) {
+    $("#alio-finance").replaceChildren(el("div", { class: "empty" }, el("strong", { text: "결산 자료를 불러오지 못했습니다" }), el("span", { text: err.message }),
+      el("p", { class: "next" }, el("button", { class: "text-btn", type: "button", text: "다시 시도", onclick: renderFinance }))));
+    return;
+  }
   $("#alio-status").textContent = a.enabled ? `${a.status}${a.last_poll_at ? " · 마지막 수집 " + fmtTime(a.last_poll_at) : ""}` : "알리오 수집 꺼짐";
   $("#alio-orgs").textContent = a.orgs.length ? a.orgs.map((o) => o.name).join(", ") : "기관 목록을 아직 불러오지 못했습니다.";
   $("#alio-missing").textContent = a.missing.length ? `알리오에 없는 기관명: ${a.missing.join(", ")}. config/alio.toml의 표기를 확인하세요.` : "";
@@ -914,7 +1165,13 @@ async function renderMail() {
   $("#mail-off").hidden = !off;
   $("#mail-wrap").hidden = off;
   if (off) return;
-  const { items } = await api("/api/mail");
+  let items;
+  try { ({ items } = await api("/api/mail")); }
+  catch (err) {
+    $("#mail-list").replaceChildren(el("div", { class: "empty" }, el("strong", { text: "메일을 불러오지 못했습니다" }), el("span", { text: err.message }),
+      el("p", { class: "next" }, el("button", { class: "text-btn", type: "button", text: "다시 시도", onclick: renderMail }))));
+    return;
+  }
   $("#mail-list").replaceChildren(...(items.length ? items.map((m) => el("div", { class: "item", role: "listitem", tabindex: "0",
     onclick: () => openMail(m.id), onkeydown: (e) => { if (e.key === "Enter") openMail(m.id); } },
     el("span", { class: "lv", text: "메일" }), el("span", { class: "who", text: m.sender }), el("span", { class: "title", text: m.subject }),
@@ -922,7 +1179,8 @@ async function renderMail() {
     : [el("div", { class: "empty" }, el("strong", { text: "수집된 메일이 없습니다" }), el("span", { text: "설정에서 메일을 연결하세요." }))]));
 }
 async function openMail(id) {
-  const m = await api(`/api/mail/${id}`);
+  let m;
+  try { m = await api(`/api/mail/${id}`); } catch (err) { toast(err.message); return; }
   const box = $("#mail-detail");
   box.hidden = false;
   box.replaceChildren(el("div", { class: "muted small", text: `${m.sender} · ${fmtTime(m.sent_at)}` }), el("h2", { class: "h3", text: m.subject }),
@@ -933,12 +1191,14 @@ async function openMail(id) {
 
 // ---------- 설정 ----------
 async function renderSettings() {
-  const me = (state.me = await api("/api/me"));
+  let me;
+  try { me = (state.me = await api("/api/me")); } catch (err) { toast(err.message); return; }
   const kindName = { all: "보건의료 전체", watch: "감시 기업 전체", company: "기업", keyword: "키워드" };
   $("#subs").replaceChildren(...(me.subscriptions.length ? me.subscriptions.map((s) =>
     el("span", { class: "tag" }, `${kindName[s.kind]}${s.value ? ": " + s.value : ""}${s.kind === "company" && s.levels === "all" ? " (모든 공시)" : ""}`,
       el("button", { type: "button", "aria-label": `${s.value || kindName[s.kind]} 삭제`, text: "×", onclick: async () => {
-        await api(`/api/subscriptions?kind=${s.kind}&value=${encodeURIComponent(s.value)}`, { method: "DELETE" }); renderSettings(); loadCounts();
+        try { await api(`/api/subscriptions?kind=${s.kind}&value=${encodeURIComponent(s.value)}`, { method: "DELETE" }); renderSettings(); loadCounts(); }
+        catch (err) { toast(err.message); }
       } }))) : [el("span", { class: "muted small", text: "지정된 항목이 없습니다." })]));
   $("#push-state").textContent = `알림 수신: 브라우저 ${me.push_devices}대 · PC 프로그램 ${(me.pc_devices || []).length}대 · 서버 ${me.alert_mode === "notify" ? "알림 발송 중" : "기록 모드(알림 미발송)"}`;
   $("#font-size").value = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--fs")) || 14;
@@ -946,7 +1206,7 @@ async function renderSettings() {
   $("#density-select").value = store.get("nb-density", "comfy");
   $("#reporter-form").reporter_id.value = me.reporter_id || "";
   $("#stylebook-meta").textContent = me.stylebook ? `${fmtTime(me.stylebook.updated_at)} 수정 · 기사 ${me.stylebook.source_count}편 분석` : "없음";
-  $("#stylebook").value = (await api("/api/stylebook")).content || "";
+  try { $("#stylebook").value = (await api("/api/stylebook")).content || ""; } catch { $("#stylebook").value = ""; }
   $("#stylebook-build").disabled = !me.llm_ready;
   $("#mail-settings").hidden = !me.mail_enabled;
   const acc = me.mail_account;
@@ -954,7 +1214,7 @@ async function renderSettings() {
   renderPcDevices(me.pc_devices || []);
   renderMcp();
   $("#usage").textContent = me.llm_ready ? `이번 달 AI 사용 ${me.spent_krw.toLocaleString("ko-KR")}원 / 한도 ${me.limit_krw.toLocaleString("ko-KR")}원` : "AI 인증키가 등록되지 않았습니다.";
-  pollArticles();
+  pollArticles().catch(() => {});
 }
 function renderPcDevices(list) {
   $("#pc-devices").replaceChildren(...(list.length ? list.map((d) =>
@@ -1087,7 +1347,9 @@ async function checkPushButton() {
 
 // ---------- 관리자 ----------
 async function renderAdmin() {
-  const [st, us, mt] = await Promise.all([api("/api/admin/status"), api("/api/admin/users"), api("/api/admin/metrics")]);
+  let st, us, mt;
+  try { [st, us, mt] = await Promise.all([api("/api/admin/status"), api("/api/admin/users"), api("/api/admin/metrics")]); }
+  catch (err) { toast(err.message); return; }
   const t = mt.totals;
   const kv = (k, v) => [el("dt", { text: k }), el("dd", { text: v })];
   $("#metrics-totals").replaceChildren(...kv("수집 공시", `${t.disclosures}건 (중요 ${t.red}건)`), ...kv("발송 알림", `${t.alerts}건`),
@@ -1105,24 +1367,34 @@ async function renderAdmin() {
   $("#users").replaceChildren(...us.users.map((u) => el("tr", {},
     el("td", { text: u.display_name }), el("td", { text: u.username }), el("td", { text: u.role === "admin" ? "관리자" : "기자" }),
     el("td", {}, `${u.spent_krw.toLocaleString("ko-KR")} / `, el("input", { class: "limit-input", type: "number", min: "0", step: "1000", value: u.limit_krw,
-      "aria-label": `${u.display_name} 월 한도(원)`, onchange: async (e) => { await api(`/api/admin/users/${u.id}/limit`, { method: "POST", body: { krw: Number(e.target.value) } }); toast("한도를 변경했습니다."); } }), "원"),
+      "aria-label": `${u.display_name} 월 한도(원)`, onchange: async (e) => {
+        try { await api(`/api/admin/users/${u.id}/limit`, { method: "POST", body: { krw: Number(e.target.value) } }); toast("한도를 변경했습니다."); }
+        catch (err) { toast(err.message); }
+      } }), "원"),
     el("td", { text: u.active ? "활성" : "비활성" }),
     el("td", {}, u.id === state.me.id ? null : el("button", { class: "btn xs", type: "button", text: u.active ? "비활성화" : "활성화",
-      onclick: async () => { await api(`/api/admin/users/${u.id}/active?active=${u.active ? 0 : 1}`, { method: "POST" }); renderAdmin(); } })))));
+      onclick: async () => {
+        try { await api(`/api/admin/users/${u.id}/active?active=${u.active ? 0 : 1}`, { method: "POST" }); renderAdmin(); }
+        catch (err) { toast(err.message); }
+      } })))));
   $("#events").replaceChildren(...st.events.map((ev) => el("li", { text: `${fmtTime(ev.at)} [${ev.kind}] ${ev.detail || ""}` })));
 }
 $("#invite-btn").addEventListener("click", async () => {
-  const r = await api("/api/admin/invites", { method: "POST", body: { role: "reporter" } });
-  $("#invite-url").value = r.url;
-  $("#invite-url").select();
-  try { await navigator.clipboard.writeText(r.url); toast("초대 링크를 복사했습니다."); } catch { toast("초대 링크를 생성했습니다."); }
+  try {
+    const r = await api("/api/admin/invites", { method: "POST", body: { role: "reporter" } });
+    $("#invite-url").value = r.url;
+    $("#invite-url").select();
+    try { await navigator.clipboard.writeText(r.url); toast("초대 링크를 복사했습니다."); } catch { toast("초대 링크를 생성했습니다."); }
+  } catch (err) { toast(err.message); }
 });
 
 // ---------- 휴대폰 '더보기' ----------
-$("#more-tab").addEventListener("click", (e) => { e.stopPropagation(); $(".sidebar").classList.toggle("open"); });
+$("#more-tab").addEventListener("click", (e) => { e.stopPropagation(); setSidebar(!$(".sidebar").classList.contains("open")); });
+$("#side-close").addEventListener("click", () => setSidebar(false));
+$("#sidebar-backdrop").addEventListener("click", () => setSidebar(false));
 document.addEventListener("click", (e) => {
   const sb = $(".sidebar");
-  if (sb.classList.contains("open") && !sb.contains(e.target)) sb.classList.remove("open");
+  if (sb.classList.contains("open") && !sb.contains(e.target)) setSidebar(false);
 });
 
 // ---------- 실시간 갱신 (1분마다) ----------
@@ -1165,6 +1437,7 @@ async function boot() {
   state.lastVisit = lv ? new Date(lv) : new Date(Date.now() - 12 * 3600 * 1000);
   store.set("nb-last-visit", new Date().toISOString());
   checkPushButton().catch(() => {});
+  api("/api/summary").then(applyStatus).catch(() => {});
   if (!location.hash || location.hash === "#") location.replace("#s/inbox");
   else route();
 }
